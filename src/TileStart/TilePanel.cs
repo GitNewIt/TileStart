@@ -227,6 +227,7 @@ public class GroupsPanel : Panel
         rects.Clear();
         double maxRight = 0, maxBottom = 0;
         othersBottom = new int[n];
+        othersBottomPx = new double[n];
         var cols = new List<(UIElement ch, TileGroup? g, int i, double h)>[n];
         for (int k = 0; k < n; k++) cols[k] = new();
         foreach (var (ch, g, i) in items)
@@ -241,15 +242,17 @@ public class GroupsPanel : Panel
             foreach (var it in cols[k])
             {
                 if (it.g is not { } g) continue;
-                int rows = (int)Math.Round(it.h / TileLayout.Pitch);
-                if (lastRows.TryGetValue(g, out int last) && last != rows && g.Row is { } gr)
+                if (lastHeights.TryGetValue(g, out double last) && Math.Abs(last - it.h) > 0.5 && g.Row is { } gr)
                 {
-                    int delta = rows - last;
-                    foreach (var o in cols[k])
-                        if (o.g is { Row: { } orow } og && og != g && !og.IsDragging && orow >= gr + last)
-                            og.Row = Math.Max(gr + rows, orow + delta);
+                    int delta = (int)Math.Round((it.h - last) / TileLayout.Pitch);
+                    int oldBottomRow = gr + (int)Math.Floor(Math.Round(last, 2) / TileLayout.Pitch);
+                    int newBottomRow = gr + (int)Math.Floor(Math.Round(it.h, 2) / TileLayout.Pitch);
+                    if (delta != 0)
+                        foreach (var o in cols[k])
+                            if (o.g is { Row: { } orow } og && og != g && !og.IsDragging && orow >= oldBottomRow)
+                                og.Row = Math.Max(newBottomRow, orow + delta);
                 }
-                lastRows[g] = rows;
+                lastHeights[g] = it.h;
             }
         for (int k = 0; k < n; k++) cols[k] = new();
         for (int i = 0; i < InternalChildren.Count; i++)
@@ -261,7 +264,7 @@ public class GroupsPanel : Panel
 
         for (int k = 0; k < n; k++)
         {
-            // 以小格为单位：正被拖动的分组优先占据自己的行，其余分组按行排列，重叠时向下推开
+            // 正被拖动的分组优先占据自己的位置（支持精确像素 DragY），其余分组紧贴或按行排列，重叠时向下推开
             var reserved = new List<(double top, double bottom)>();
             void Place((UIElement ch, TileGroup? g, int i, double h) it, double y)
             {
@@ -269,14 +272,18 @@ public class GroupsPanel : Panel
                 // 分组按自己的宽度（3 或 4 个中磁贴）排布，不依赖子元素尚未更新的期望尺寸
                 double gw = it.g != null ? it.g.ColumnWidth : d.Width;
                 rects[it.ch] = new Rect(colX[k], y, Math.Min(gw, colW[k]), d.Height);
-                if (it.g != null) it.g.LayoutRow = (int)Math.Round(y / TileLayout.Pitch);
+                if (it.g != null)
+                {
+                    it.g.LayoutY = y;
+                    it.g.LayoutRow = (int)Math.Floor(Math.Round(y, 2) / TileLayout.Pitch);
+                }
                 maxRight = Math.Max(maxRight, colX[k] + d.Width);
                 maxBottom = Math.Max(maxBottom, y + it.h);
             }
 
             foreach (var it in cols[k].Where(x => x.g is { IsDragging: true }))
             {
-                double y = Math.Max(0, it.g!.Row ?? 0) * TileLayout.Pitch;
+                double y = it.g!.DragY ?? Math.Max(0, it.g.Row ?? 0) * TileLayout.Pitch;
                 reserved.Add((y, y + it.h));
                 Place(it, y);
             }
@@ -287,17 +294,20 @@ public class GroupsPanel : Panel
                          .OrderBy(x => Displaced(x.g) ? 1 : 0).ThenBy(x => Displaced(x.g) ? x.g!.Column : 0)
                          .ThenBy(x => x.g?.Row ?? int.MaxValue).ThenBy(x => x.i))
             {
-                double y = Displaced(it.g) ? bottom : Math.Max(bottom, (it.g?.Row ?? 0) * TileLayout.Pitch);
+                double targetY = (it.g?.Row ?? 0) * TileLayout.Pitch;
+                // 若仅比上方分组底部多出不足一格，视为紧贴（消除旧配置因向上取整留下的 22px 缝隙）
+                double y = Displaced(it.g) || targetY - bottom < TileLayout.Pitch ? bottom : targetY;
                 bool moved = true;
                 while (moved)
                 {
                     moved = false;
                     foreach (var (top, bot) in reserved)
-                        if (y < bot && y + it.h > top) { y = bot; moved = true; }
+                        if (y < bot - 0.5 && y + it.h > top + 0.5) { y = bot; moved = true; }
                 }
                 Place(it, y);
                 bottom = y + it.h;
-                othersBottom[k] = Math.Max(othersBottom[k], (int)Math.Round(bottom / TileLayout.Pitch));
+                othersBottomPx[k] = Math.Max(othersBottomPx[k], bottom);
+                othersBottom[k] = Math.Max(othersBottom[k], (int)Math.Floor(Math.Round(bottom, 2) / TileLayout.Pitch));
             }
         }
         int used = 0;
@@ -319,14 +329,52 @@ public class GroupsPanel : Panel
     }
 
     int[] othersBottom = Array.Empty<int>();
-    /// <summary>上次排布时各分组的高度（行数），用于高度变化时带动下方分组</summary>
-    readonly Dictionary<TileGroup, int> lastRows = new();
+    double[] othersBottomPx = Array.Empty<double>();
+    /// <summary>上次排布时各分组的像素高度，用于高度变化时带动下方分组</summary>
+    readonly Dictionary<TileGroup, double> lastHeights = new();
 
-    /// <summary>某栏中除正被拖动的分组外，其余分组占到的行数（拖动分组时最多放到紧挨其下方）</summary>
+    /// <summary>某栏中除正被拖动的分组外，其余分组占到的行数</summary>
     public int OthersBottom(int col) => col >= 0 && col < othersBottom.Length ? othersBottom[col] : 0;
 
-    /// <summary>拖动分组时允许的最低行：所有栏中其余分组的最低处（栏里只有它自己时也能上下移动）</summary>
-    public int MaxRowFor(int col) => Math.Max(OthersBottom(col), othersBottom.Length > 0 ? othersBottom.Max() : 0);
+    /// <summary>某栏中除正被拖动的分组外，其余分组占到的像素高度</summary>
+    public double OthersBottomPx(int col) => col >= 0 && col < othersBottomPx.Length ? othersBottomPx[col] : 0;
+
+    /// <summary>拖动分组时允许的最低像素位置：所有栏中其余分组的最低处（栏里只有它自己时也能上下移动）</summary>
+    public double MaxYFor(int col) => Math.Max(OthersBottomPx(col), othersBottomPx.Length > 0 ? othersBottomPx.Max() : 0);
+
+    /// <summary>分组当前占用的纵向像素高度</summary>
+    public double HeightOf(TileGroup g) => lastHeights.TryGetValue(g, out double h) ? Math.Max(TileLayout.Pitch, h) : TileLayout.Pitch * 3;
+
+    /// <summary>
+    /// 计算第 col 栏中除 except 外其余分组的自然排布像素区间（(Group, Top, Bottom)，按 Top 升序）。
+    /// 不受正在拖动分组占位的影响，用于拖动分组时稳定判断双向过中线换位，避免来回抖动。
+    /// </summary>
+    public List<(TileGroup Group, double Top, double Bottom)> OtherGroupItems(int col, TileGroup except)
+    {
+        var list = new List<(TileGroup g, int i)>();
+        for (int i = 0; i < InternalChildren.Count; i++)
+        {
+            if ((InternalChildren[i] as FrameworkElement)?.DataContext is not TileGroup g || g == except) continue;
+            if (ColumnOf(g, i) == col) list.Add((g, i));
+        }
+
+        bool Displaced(TileGroup g) => g is { Column: { } gc } && gc >= ColumnCount;
+        var result = new List<(TileGroup Group, double Top, double Bottom)>();
+        double bottom = 0;
+        foreach (var (g, _) in list
+                     .OrderBy(x => Displaced(x.g) ? 1 : 0)
+                     .ThenBy(x => Displaced(x.g) ? x.g.Column : 0)
+                     .ThenBy(x => x.g.Row ?? int.MaxValue)
+                     .ThenBy(x => x.i))
+        {
+            double targetY = (g.Row ?? 0) * TileLayout.Pitch;
+            double top = Displaced(g) || targetY - bottom < TileLayout.Pitch ? bottom : targetY;
+            double h = HeightOf(g);
+            result.Add((g, top, top + h));
+            bottom = top + h;
+        }
+        return result;
+    }
     int ColumnOf(UIElement ch, int index) =>
         (ch as FrameworkElement)?.DataContext is TileGroup g ? ColumnOf(g, index) : index % ColumnCount;
 
@@ -334,8 +382,8 @@ public class GroupsPanel : Panel
     public int ColumnOf(TileGroup g, int index) =>
         g.Column is { } c ? Math.Clamp(c, 0, ColumnCount - 1) : index % ColumnCount;
 
-    /// <summary>分组占用的纵向高度：向上取整到小格的整数倍，各栏磁贴纵向落在同一网格上</summary>
-    public static double SlotHeight(double h) => Math.Ceiling(Math.Round(h, 2) / TileLayout.Pitch) * TileLayout.Pitch;
+    /// <summary>分组占用的纵向高度（直接按内容实际高度，不再向上补齐 22px 留白）</summary>
+    public static double SlotHeight(double h) => Math.Round(h, 2);
 
     /// <summary>给定面板内的横坐标所在的栏</summary>
     public int ColumnAt(double x)

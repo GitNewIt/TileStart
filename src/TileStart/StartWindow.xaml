@@ -187,13 +187,11 @@
 
         <!-- ========== 分组 ========== -->
         <DataTemplate x:Key="GroupTpl" DataType="{x:Type local:TileGroup}">
-            <Border x:Name="GroupRoot" Margin="0,0,24,22" Background="Transparent" AllowDrop="True"
+            <Border x:Name="GroupRoot" Margin="0,0,24,0" Background="Transparent" AllowDrop="True"
                     CornerRadius="{DynamicResource TileCorner}"
                     DragOver="Group_DragOver" Drop="Group_Drop">
                 <StackPanel x:Name="GroupContent">
-                    <!-- 标题栏：按住拖动可调整分组位置（单击仍可重命名） -->
-                    <!-- 标题行 26 + 8，加上分组下边距 22，正好一行小磁贴（4 + 48 + 4 = 56）：
-                         上下两个分组的磁贴之间相隔一行，标题就在这一行里；分组纵向占用正好是整数格 -->
+                    <!-- 标题栏：按住拖动可调整分组位置（单击仍可重命名）；本身高度 26 + 8 即可作为上下分组之间的视觉间距 -->
                     <DockPanel Height="26" Margin="0,0,0,8" Background="Transparent"
                                PreviewMouseLeftButtonDown="GroupHeader_MouseDown"
                                PreviewMouseMove="GroupHeader_MouseMove"

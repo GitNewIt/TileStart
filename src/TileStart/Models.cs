@@ -179,6 +179,10 @@ public class TileGroup : ObservableObject
     public int? Row { get; set; }
     /// <summary>本次排布实际所在的行（不保存）</summary>
     [JsonIgnore] public int LayoutRow { get; set; } = -1;
+    /// <summary>本次排布实际所在的纵向像素位置（不保存）</summary>
+    [JsonIgnore] public double LayoutY { get; set; }
+    /// <summary>拖动分组期间使用的精确纵向像素位置（不保存，松手后清空）</summary>
+    [JsonIgnore] public double? DragY { get; set; }
 
     int? cells;
     /// <summary>该分组自己的宽度（小格数：6 = 3 个中磁贴，8 = 4 个中磁贴）；为空时用设置里的分组宽度</summary>

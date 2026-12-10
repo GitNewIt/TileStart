@@ -367,6 +367,61 @@ public partial class StartWindow : Window
         UpdateLayout();
         foreach (var x in g.Tiles)
             if (x.LayoutRow >= 0) { x.Row = x.LayoutRow; x.Col = x.LayoutCol; }
+        if (CompactEmptyRows(g))
+        {
+            FindChild<GroupsPanel>(GroupsHost)?.InvalidateMeasure();
+            UpdateLayout();
+        }
+    }
+
+    /// <summary>
+    /// 消除分组中的完全空行（以最小单元格 1 行为单位）：
+    /// 找出没有任何磁贴覆盖的行并删除，将其下方的磁贴按上方累计空行数整体上移，
+    /// 保持各磁贴之间的相对位置不变且不会产生重叠。
+    /// </summary>
+    bool CompactEmptyRows(TileGroup g)
+    {
+        if (g.Tiles.Count == 0) return false;
+        // 确保参与计算的磁贴都有确定的行号
+        foreach (var x in g.Tiles)
+            if (x.Row == null && x.LayoutRow >= 0) { x.Row = x.LayoutRow; x.Col = x.LayoutCol; }
+
+        int maxRow = 0;
+        foreach (var x in g.Tiles)
+            if (x.Row is { } r) maxRow = Math.Max(maxRow, r + x.RowSpan);
+        if (maxRow <= 0) return false;
+
+        // 标记每一个单元格行是否被任意磁贴占用
+        var occupied = new bool[maxRow];
+        foreach (var x in g.Tiles)
+        {
+            if (x.Row is not { } r) continue;
+            int from = Math.Max(0, r), to = Math.Min(maxRow, r + x.RowSpan);
+            for (int y = from; y < to; y++) occupied[y] = true;
+        }
+
+        // 计算每一行上方累计有多少个完全空白的行
+        var shift = new int[maxRow];
+        int empty = 0;
+        for (int y = 0; y < maxRow; y++)
+        {
+            shift[y] = empty;
+            if (!occupied[y]) empty++;
+        }
+        if (empty == 0) return false;
+
+        bool changed = false;
+        foreach (var x in g.Tiles)
+        {
+            if (x.Row is { } r && r >= 0 && r < maxRow && shift[r] > 0)
+            {
+                x.Row = r - shift[r];
+                changed = true;
+            }
+        }
+        if (changed && GroupsHost.ItemContainerGenerator.ContainerFromItem(g) is DependencyObject box && FindChild<TilePanel>(box) is { } panel)
+            panel.InvalidateMeasure();
+        return changed;
     }
 
     /// <summary>分组变宽后窗口放不下时立即加宽窗口，避免最右侧的分组被并入前一栏</summary>
@@ -1372,6 +1427,13 @@ public partial class StartWindow : Window
         // 只清理被这次拖拽拖空的原分组 / 临时分组，不动用户原本就空着的分组
         if (dragOrigGroup is { Tiles.Count: 0 } og && og != home) cfg.Groups.Remove(og);
         if (tempGroup is { Tiles.Count: 0 } tg && tg != home) cfg.Groups.Remove(tg);
+        if (dropped)
+        {
+            // 拖动放下后自动删掉目标分组和原分组中出现的空行，下方图标整体上移
+            if (home != null) CompactEmptyRows(home);
+            if (dragOrigGroup != null && dragOrigGroup != home && cfg.Groups.Contains(dragOrigGroup))
+                CompactEmptyRows(dragOrigGroup);
+        }
         tempGroup = null;
         dragTile = null;
         dragOrigGroup = null;
@@ -1712,6 +1774,9 @@ public partial class StartWindow : Window
     TileGroup? dragGroup;
     int dragGroupOrigIndex;
     int? dragGroupOrigColumn, dragGroupOrigRow;
+    double dragGroupOrigY;
+    Dictionary<TileGroup, int?> dragGroupOrigRows = new();
+    List<(TileGroup Group, double Top, double Bottom)> dragOrigColRanges = new();
 
     /// <summary>把各分组当前所在的栏和行固定下来，之后移动其中一个时其余分组保持不动</summary>
     void FreezeGroupPositions()
@@ -1764,6 +1829,12 @@ public partial class StartWindow : Window
         dragGroupOrigRow = g.Row;
         FreezeGroupPositions(); // 拖动时其余分组不换栏、不移动（只有被占位的才让开）
         dragGroupOrigIndex = cfg.Groups.IndexOf(g);
+        dragGroupOrigY = g.LayoutY;
+        g.DragY = g.LayoutY;
+        dragGroupOrigRows = cfg.Groups.ToDictionary(x => x, x => x.Row);
+        dragOrigColRanges = FindChild<GroupsPanel>(GroupsHost) is { } gp0 && g.Column is { } oc
+            ? gp0.OtherGroupItems(oc, g)
+            : new();
 
         // 整个分组的影像跟随鼠标（补一层底色，避免透明样式下影像只有图标）
         var dpi = VisualTreeHelper.GetDpi(this);
@@ -1804,38 +1875,167 @@ public partial class StartWindow : Window
         {
             if (!dropped)
             {
-                // 取消：回到原来的栏和行
+                // 取消：回到原来的栏和行（同时还原拖动期间临时上移让位的其他分组）
+                g.DragY = null;
                 g.Column = dragGroupOrigColumn;
                 g.Row = dragGroupOrigRow;
+                foreach (var (og, orow) in dragGroupOrigRows)
+                    if (og != g && cfg.Groups.Contains(og)) og.Row = orow;
                 FindChild<GroupsPanel>(GroupsHost)?.InvalidateMeasure();
             }
             else
             {
-                // 放下：保存所有分组的实际位置（含被推开的）
+                // 放下：保存所有分组的实际位置（含被推开或上移让位的）
                 UpdateLayout();
                 foreach (var x in cfg.Groups)
                     if (x.LayoutRow >= 0) x.Row = x.LayoutRow;
+                g.DragY = null;
             }
             g.IsDragging = false;
         }
         dragGroup = null;
+        dragGroupOrigRows.Clear();
+        dragOrigColRanges.Clear();
         if (Keyboard.FocusedElement is TextBox tb && tb != SearchBox) SearchBox.Focus(); // 不要停在分组名编辑状态
         ConfigStore.Save(cfg);
     }
 
-    /// <summary>拖动分组时：占位实时移到影像所在的栏和位置，其余分组让开</summary>
+    /// <summary>拖动分组时：占位实时移到影像所在的栏和位置，双向过中线后才与目标分组换位</summary>
     void GroupLivePlace()
     {
         if (dragGroup is not { } g || FindChild<GroupsPanel>(GroupsHost) is not { } gp) return;
         var p = CursorIn(gp);
-        // 影像中心决定所在栏；影像顶部以小格为步长决定所在行（最多放到该栏其余分组紧下方）
+        // 影像中心决定所在栏；影像顶部决定目标纵向像素位置
         int col = gp.ColumnAt(p.X - dragGrabOffset.X + DragGhost.Width / 2);
-        int row = (int)Math.Round((p.Y - dragGrabOffset.Y) / TileLayout.Pitch);
-        row = Math.Clamp(row, 0, gp.MaxRowFor(col));
-        if (g.Column == col && g.Row == row) return;
+        double fy = p.Y - dragGrabOffset.Y;
+        double snappedY = Math.Round(fy / TileLayout.Pitch) * TileLayout.Pitch;
+
+        double maxY = gp.MaxYFor(col);
+        double h = gp.HeightOf(g);
+        const double stick = 8; // 中线附近小幅迟滞（像素），防止鼠标停在中线时抖动
+
+        // 记录本次要应用到原栏其他分组的目标行（默认全部恢复为拖动开始时的原始行）
+        var desiredOtherRows = new Dictionary<TileGroup, int?>();
+        foreach (var o in dragOrigColRanges)
+            desiredOtherRows[o.Group] = dragGroupOrigRows.GetValueOrDefault(o.Group, (int)Math.Floor(o.Top / TileLayout.Pitch));
+
+        double targetY;
+        if (col == dragGroupOrigColumn)
+        {
+            // 同栏拖动：以拖动开始时的稳定像素区间为基准，分别处理向上越过与向下越过
+            var above = dragOrigColRanges.Where(o => o.Top < dragGroupOrigY - 0.5).ToList();
+            var below = dragOrigColRanges.Where(o => o.Top >= dragGroupOrigY - 0.5).ToList();
+
+            // 1. 检查是否向上越过上方某分组的中线（用影像顶部 fy 判断）
+            double? insertAboveY = null;
+            foreach (var o in above)
+            {
+                double mid = (o.Top + o.Bottom) / 2.0;
+                double curY = g.DragY ?? g.LayoutY;
+                double threshold = g.Column == col && curY <= o.Top + 0.5 ? mid + stick : mid - stick;
+                if (fy < threshold) { insertAboveY = o.Top; break; }
+            }
+
+            if (insertAboveY is { } ay)
+            {
+                targetY = ay;
+            }
+            else
+            {
+                // 2. 检查是否向下越过下方某些分组的中线（用影像底部 fy + h 判断）
+                var passed = new List<(TileGroup Group, double Top, double Bottom)>();
+                foreach (var o in below)
+                {
+                    double mid = (o.Top + o.Bottom) / 2.0;
+                    bool alreadyShifted = o.Group.LayoutY < o.Top - 0.5;
+                    double threshold = alreadyShifted ? mid - stick : mid + stick;
+                    if (fy + h > threshold) passed.Add(o);
+                    else break;
+                }
+
+                if (passed.Count > 0)
+                {
+                    // 被越过的下方分组依次上移到拖动分组原来的起始位置，腾出下方空间给拖动分组
+                    double cursor = dragGroupOrigY;
+                    foreach (var o in passed)
+                    {
+                        desiredOtherRows[o.Group] = (int)Math.Floor(Math.Round(cursor, 2) / TileLayout.Pitch);
+                        cursor += o.Bottom - o.Top;
+                    }
+                    double nextTop = passed.Count < below.Count ? below[passed.Count].Top : double.PositiveInfinity;
+                    targetY = double.IsFinite(nextTop)
+                        ? Math.Clamp(snappedY, cursor, Math.Max(cursor, nextTop - h))
+                        : Math.Max(cursor, snappedY);
+                }
+                else
+                {
+                    // 未越过任何上下分组的中线：停留在上下分组之间的可用区域内
+                    double minY = above.Count > 0 ? above[^1].Bottom : 0;
+                    double maxAvailY = below.Count > 0 ? Math.Max(minY, below[0].Top - h) : maxY;
+                    targetY = Math.Clamp(snappedY, minY, maxAvailY);
+                }
+            }
+            targetY = Math.Clamp(targetY, 0, maxY);
+        }
+        else
+        {
+            // 跨栏拖动：在目标栏按过中线规则决定放在目标分组上方或紧下方
+            targetY = SnapCrossColumnY(gp, g, col, fy, snappedY, h, maxY, stick);
+        }
+
+        int row = (int)Math.Floor(Math.Round(targetY, 2) / TileLayout.Pitch);
+        bool changed = g.Column != col || g.Row != row || Math.Abs((g.DragY ?? -1) - targetY) > 0.5;
+        foreach (var (og, targetRow) in desiredOtherRows)
+        {
+            if (og.Row != targetRow) { og.Row = targetRow; changed = true; }
+        }
+        if (!changed) return;
         g.Column = col;
         g.Row = row;
+        g.DragY = targetY;
         gp.InvalidateMeasure();
+    }
+
+    /// <summary>跨栏拖动分组时的过中线换位判定：未过目标分组中线前不提前挤开它</summary>
+    static double SnapCrossColumnY(GroupsPanel gp, TileGroup g, int col, double fy, double snappedY, double h, double maxY, double stick)
+    {
+        double targetY = Math.Clamp(snappedY, 0, maxY);
+        var others = gp.OtherGroupItems(col, g);
+        if (others.Count == 0) return targetY;
+
+        double curY = g.DragY ?? g.LayoutY;
+        // 影像顶部落在某分组区间内：过中线放到其顶部，否则停在其紧下方
+        for (int i = 0; i < others.Count; i++)
+        {
+            var (_, top, bot) = others[i];
+            if (fy >= top && fy < bot)
+            {
+                double mid = (top + bot) / 2.0;
+                double threshold = g.Column == col && Math.Abs(curY - top) < 0.5 ? mid + stick
+                                 : g.Column == col && Math.Abs(curY - bot) < 0.5 ? mid - stick
+                                 : mid;
+                targetY = fy < threshold ? top : bot;
+                return Math.Clamp(targetY, 0, maxY);
+            }
+        }
+
+        // 影像底部侵入某分组但未过中线：若上方空间足够，停在其紧上方
+        for (int i = 0; i < others.Count; i++)
+        {
+            var (_, top, bot) = others[i];
+            if (fy < top && fy + h > top)
+            {
+                double mid = (top + bot) / 2.0;
+                if (fy + h <= mid)
+                {
+                    double prevBot = i > 0 ? others[i - 1].Bottom : 0;
+                    if (top - prevBot >= h - 0.5) targetY = Math.Min(targetY, top - h);
+                }
+                break;
+            }
+        }
+
+        return Math.Clamp(targetY, 0, maxY);
     }
     void Board_PreviewDragOver(object sender, DragEventArgs e)
     {
@@ -2165,6 +2365,7 @@ public partial class StartWindow : Window
             var g = GroupOf(t);
             g?.Tiles.Remove(t);
             if (g is { Tiles.Count: 0 }) cfg.Groups.Remove(g);
+            else if (g != null && CompactEmptyRows(g)) FindChild<GroupsPanel>(GroupsHost)?.InvalidateMeasure();
             ConfigStore.Save(cfg);
             RefreshPinned();
         }, glyph: "\uE77A"));
@@ -2174,12 +2375,19 @@ public partial class StartWindow : Window
 
     void UnpinTarget(string target)
     {
+        bool compacted = false;
         foreach (var g in cfg.Groups.ToList())
         {
+            bool removed = false;
             foreach (var x in g.Tiles.Where(x => x.Kind == TileKind.App && string.Equals(x.Target, target, StringComparison.OrdinalIgnoreCase)).ToList())
+            {
                 g.Tiles.Remove(x);
+                removed = true;
+            }
             if (g.Tiles.Count == 0) cfg.Groups.Remove(g);
+            else if (removed && CompactEmptyRows(g)) compacted = true;
         }
+        if (compacted) FindChild<GroupsPanel>(GroupsHost)?.InvalidateMeasure();
         ConfigStore.Save(cfg);
         RefreshPinned();
     }
