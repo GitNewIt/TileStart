@@ -5,6 +5,7 @@ namespace TileStart;
 
 /// <summary>
 /// 拦截任务栏"开始"按钮的点击，改为打开磁贴开始屏幕；按住 Shift 点击时放行，打开系统原始开始菜单。
+/// 系统开始菜单已经打开时同样放行，让任务栏照常把它关掉（否则两个开始菜单会叠在一起）。
 /// Win11 任务栏是 XAML 绘制的，开始按钮没有独立 HWND，因此在后台线程用 UI Automation 找到它的屏幕矩形并缓存，
 /// 钩子回调里只做矩形命中判断，保证不拖慢鼠标。
 /// </summary>
@@ -29,16 +30,13 @@ public sealed class StartButtonHook : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     struct RECT { public int left, top, right, bottom; }
 
-    [DllImport("user32.dll", SetLastError = true)]
-    static extern IntPtr SetWindowsHookEx(int idHook, Native.LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vKey);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string? title);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out RECT r);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
 
-    IntPtr hook;
-    Native.LowLevelKeyboardProc? proc;
+    LowLevelHook? hook;
     volatile Rect32[] buttons = [];
     bool swallowUp;
     volatile bool disposed;
@@ -60,48 +58,44 @@ public sealed class StartButtonHook : IDisposable
 
     public void Install()
     {
-        proc = Callback;
-        hook = SetWindowsHookEx(WH_MOUSE_LL, proc, Native.GetModuleHandle(null), 0);
-        if (hook == IntPtr.Zero) App.Log(new Exception("鼠标钩子安装失败：" + Marshal.GetLastWin32Error()));
+        // 钩子放在专用线程，回调不受 UI 线程忙碌影响（见 LowLevelHook）；StartClicked / GlobalMouseDown 也在该线程触发
+        hook = new LowLevelHook(WH_MOUSE_LL, OnMouse, "StartButtonHook");
 
         locator = new Thread(LocateLoop) { IsBackground = true, Name = "StartButtonLocator" };
         locator.SetApartmentState(ApartmentState.MTA);
         locator.Start();
     }
 
-    IntPtr Callback(int nCode, IntPtr wParam, IntPtr lParam)
+    /// <summary>返回 true 表示吞掉这次鼠标输入</summary>
+    bool OnMouse(IntPtr wParam, IntPtr lParam)
     {
-        if (nCode >= 0)
+        int msg = (int)wParam;
+        if (msg == WM_LBUTTONDOWN)
         {
-            int msg = (int)wParam;
-            if (msg == WM_LBUTTONDOWN)
+            var m = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
+            if ((m.flags & LLMHF_INJECTED) != 0) return false;
+            if (Enabled && HitStart(m.pt.x, m.pt.y) is { } hit
+                && (GetAsyncKeyState(VK_SHIFT) & 0x8000) == 0
+                && !SystemStartMenu.IsOpen())
             {
-                var m = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
-                if ((m.flags & LLMHF_INJECTED) == 0)
-                {
-                    if (Enabled && HitStart(m.pt.x, m.pt.y) is { } hit
-                        && (GetAsyncKeyState(VK_SHIFT) & 0x8000) == 0)
-                    {
-                        swallowUp = true;
-                        StartClicked?.Invoke(hit);
-                        return 1;
-                    }
-                    GlobalMouseDown?.Invoke(m.pt.x, m.pt.y);
-                }
+                swallowUp = true;
+                StartClicked?.Invoke(hit);
+                return true;
             }
-            else if (msg == WM_LBUTTONUP && swallowUp)
-            {
-                swallowUp = false;
-                return 1;
-            }
-            else if (msg is WM_RBUTTONDOWN or WM_MBUTTONDOWN)
-            {
-                var m = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
-                if ((m.flags & LLMHF_INJECTED) == 0)
-                    GlobalMouseDown?.Invoke(m.pt.x, m.pt.y);
-            }
+            GlobalMouseDown?.Invoke(m.pt.x, m.pt.y);
         }
-        return Native.CallNextHookEx(hook, nCode, wParam, lParam);
+        else if (msg == WM_LBUTTONUP && swallowUp)
+        {
+            swallowUp = false;
+            return true;
+        }
+        else if (msg is WM_RBUTTONDOWN or WM_MBUTTONDOWN)
+        {
+            var m = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
+            if ((m.flags & LLMHF_INJECTED) == 0)
+                GlobalMouseDown?.Invoke(m.pt.x, m.pt.y);
+        }
+        return false;
     }
 
     Rect32? HitStart(int x, int y)
@@ -175,7 +169,7 @@ public sealed class StartButtonHook : IDisposable
     public void Dispose()
     {
         disposed = true;
-        if (hook != IntPtr.Zero) Native.UnhookWindowsHookEx(hook);
-        hook = IntPtr.Zero;
+        hook?.Dispose();
+        hook = null;
     }
 }
