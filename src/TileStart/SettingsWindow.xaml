@@ -1,0 +1,326 @@
+<Window x:Class="TileStart.SettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="TileStart 设置" Width="700" Height="820" MinWidth="580" MinHeight="480"
+        WindowStartupLocation="Manual" FontFamily="{StaticResource UiFont}">
+    <Window.Resources>
+        <Style x:Key="Card" TargetType="Border">
+            <Setter Property="Background" Value="{DynamicResource CardBackgroundFillColorDefaultBrush}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource CardStrokeColorDefaultBrush}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="6"/>
+            <Setter Property="Padding" Value="16,12"/>
+            <Setter Property="Margin" Value="0,0,0,4"/>
+            <Setter Property="MinHeight" Value="64"/>
+        </Style>
+        <Style x:Key="Section" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="15"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Margin" Value="2,22,0,8"/>
+        </Style>
+        <Style x:Key="RowTitle" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="14"/>
+        </Style>
+        <Style x:Key="RowDesc" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Opacity" Value="0.7"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="Margin" Value="0,2,12,0"/>
+        </Style>
+        <Style x:Key="RowText" TargetType="StackPanel">
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+        <Style x:Key="ValueText" TargetType="TextBlock">
+            <Setter Property="Width" Value="64"/>
+            <Setter Property="TextAlignment" Value="Right"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+    </Window.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <StackPanel Margin="28,16,28,24">
+                <TextBlock Text="设置" FontSize="28" FontWeight="SemiBold"/>
+
+                <!-- ================= 常规 ================= -->
+                <TextBlock Text="常规" Style="{StaticResource Section}"/>
+                <Border Style="{StaticResource Card}">
+                    <DockPanel>
+                        <CheckBox MinWidth="0" VerticalAlignment="Center" x:Name="ChkAutoStart" DockPanel.Dock="Right" Checked="Changed" Unchecked="Changed"/>
+                        <StackPanel Style="{StaticResource RowText}">
+                            <TextBlock Text="开机自动启动" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="登录 Windows 后在后台启动 TileStart" Style="{StaticResource RowDesc}"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+                <Border Style="{StaticResource Card}">
+                    <DockPanel>
+                        <CheckBox MinWidth="0" VerticalAlignment="Center" x:Name="ChkTrayIcon" DockPanel.Dock="Right" Checked="Changed" Unchecked="Changed"/>
+                        <StackPanel Style="{StaticResource RowText}">
+                            <TextBlock Text="显示托盘图标" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="隐藏后，可在开始屏幕空白处右键打开设置或退出 TileStart" Style="{StaticResource RowDesc}"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+                <Border Style="{StaticResource Card}">
+                    <DockPanel>
+                        <CheckBox MinWidth="0" VerticalAlignment="Center" x:Name="ChkWinKey" DockPanel.Dock="Right" Checked="Changed" Unchecked="Changed"/>
+                        <StackPanel Style="{StaticResource RowText}">
+                            <TextBlock Text="单击 Win 键打开磁贴开始屏幕" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="按住 Shift 再单击 Win 键，仍然打开系统原始开始菜单" Style="{StaticResource RowDesc}"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+                <Border Style="{StaticResource Card}">
+                    <DockPanel>
+                        <CheckBox MinWidth="0" VerticalAlignment="Center" x:Name="ChkStartButton" DockPanel.Dock="Right" Checked="Changed" Unchecked="Changed"/>
+                        <StackPanel Style="{StaticResource RowText}">
+                            <TextBlock Text="点击任务栏开始按钮打开磁贴开始屏幕" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="支持每块显示器上的任务栏；按住 Shift 点击仍打开系统原始开始菜单" Style="{StaticResource RowDesc}"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+
+                <Border Style="{StaticResource Card}">
+                    <DockPanel>
+                        <TextBox x:Name="TxtHotkey" DockPanel.Dock="Right" Width="220" VerticalAlignment="Center"
+                                 IsReadOnly="True" IsReadOnlyCaretVisible="False" PreviewKeyDown="Hotkey_KeyDown"
+                                 InputMethod.IsInputMethodEnabled="False"/>
+                        <StackPanel Style="{StaticResource RowText}">
+                            <TextBlock Text="打开 / 关闭的快捷键" Style="{StaticResource RowTitle}"/>
+                            <TextBlock x:Name="TxtHotkeyStatus" Style="{StaticResource RowDesc}"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+
+                <!-- ================= 位置与大小 ================= -->
+                <TextBlock Text="位置与大小" Style="{StaticResource Section}"/>
+                <Border Style="{StaticResource Card}">
+                    <DockPanel>
+                        <ComboBox Width="220" VerticalAlignment="Center" x:Name="CmbAlign" DockPanel.Dock="Right" SelectionChanged="Changed">
+                            <ComboBoxItem Content="跟随任务栏对齐方式" Tag="Auto"/>
+                            <ComboBoxItem Content="对齐开始按钮" Tag="Button"/>
+                            <ComboBoxItem Content="靠左" Tag="Left"/>
+                            <ComboBoxItem Content="居中" Tag="Center"/>
+                            <ComboBoxItem Content="靠右" Tag="Right"/>
+                        </ComboBox>
+                        <StackPanel Style="{StaticResource RowText}">
+                            <TextBlock Text="开始屏幕出现位置" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="总是贴着点击的那块显示器的任务栏弹出；这里控制沿任务栏方向的对齐" Style="{StaticResource RowDesc}"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+                <Border Style="{StaticResource Card}">
+                    <DockPanel>
+                        <ComboBox Width="220" VerticalAlignment="Center" x:Name="CmbMonitor" DockPanel.Dock="Right" SelectionChanged="Changed">
+                            <ComboBoxItem Content="鼠标所在的显示器" Tag="Mouse"/>
+                            <ComboBoxItem Content="主显示器" Tag="Primary"/>
+                        </ComboBox>
+                        <StackPanel Style="{StaticResource RowText}">
+                            <TextBlock Text="Win 键 / 快捷键在哪块显示器打开" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="点击开始按钮时总是在该按钮所在的显示器打开" Style="{StaticResource RowDesc}"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+                <Border Style="{StaticResource Card}">
+                    <DockPanel>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Slider Width="220" VerticalAlignment="Center" IsSnapToTickEnabled="True" x:Name="SldMargin" Minimum="0" Maximum="48" TickFrequency="1" ValueChanged="Changed"/>
+                            <TextBlock Style="{StaticResource ValueText}" Text="{Binding Value, ElementName=SldMargin, StringFormat={}{0:0} px}"/>
+                        </StackPanel>
+                        <StackPanel Style="{StaticResource RowText}">
+                            <TextBlock Text="与任务栏的间距" Style="{StaticResource RowTitle}"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+                <Border Style="{StaticResource Card}">
+                    <DockPanel>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Slider Width="220" VerticalAlignment="Center" IsSnapToTickEnabled="True" x:Name="SldWidth" Minimum="560" Maximum="3000" TickFrequency="10" ValueChanged="Changed"/>
+                            <TextBlock Style="{StaticResource ValueText}" Text="{Binding Value, ElementName=SldWidth, StringFormat={}{0:0}}"/>
+                        </StackPanel>
+                        <StackPanel Style="{StaticResource RowText}">
+                            <TextBlock Text="宽度" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="也可以直接拖拽开始屏幕的边缘调整；超出显示器工作区时自动收缩" Style="{StaticResource RowDesc}"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+                <Border Style="{StaticResource Card}">
+                    <DockPanel>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Slider Width="220" VerticalAlignment="Center" IsSnapToTickEnabled="True" x:Name="SldHeight" Minimum="380" Maximum="2000" TickFrequency="10" ValueChanged="Changed"/>
+                            <TextBlock Style="{StaticResource ValueText}" Text="{Binding Value, ElementName=SldHeight, StringFormat={}{0:0}}"/>
+                        </StackPanel>
+                        <StackPanel Style="{StaticResource RowText}">
+                            <TextBlock Text="高度" Style="{StaticResource RowTitle}"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+
+                <!-- ================= 外观 ================= -->
+                <TextBlock Text="外观" Style="{StaticResource Section}"/>
+                <Border Style="{StaticResource Card}">
+                    <DockPanel>
+                        <ComboBox Width="220" VerticalAlignment="Center" x:Name="CmbStyle" DockPanel.Dock="Right" SelectionChanged="Changed">
+                            <ComboBoxItem Content="Windows 11（圆角）" Tag="Win11"/>
+                            <ComboBoxItem Content="Windows 10（直角）" Tag="Win10"/>
+                        </ComboBox>
+                        <StackPanel Style="{StaticResource RowText}">
+                            <TextBlock Text="窗口风格" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="Windows 11：窗口、磁贴、列表项为圆角；Windows 10：全部直角" Style="{StaticResource RowDesc}"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+                <Border Style="{StaticResource Card}">
+                    <DockPanel>
+                        <ComboBox Width="220" VerticalAlignment="Center" x:Name="CmbTheme" DockPanel.Dock="Right" SelectionChanged="Changed">
+                            <ComboBoxItem Content="跟随系统" Tag="System"/>
+                            <ComboBoxItem Content="浅色" Tag="Light"/>
+                            <ComboBoxItem Content="深色" Tag="Dark"/>
+                        </ComboBox>
+                        <StackPanel Style="{StaticResource RowText}">
+                            <TextBlock Text="颜色模式" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="跟随系统时，切换 Windows 浅色 / 深色模式会立即生效" Style="{StaticResource RowDesc}"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <DockPanel>
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Border x:Name="BgPreview" Width="28" Height="28" CornerRadius="4" BorderBrush="#66FFFFFF" BorderThickness="1" Margin="0,0,8,0"/>
+                                <TextBox x:Name="TxtBgColor" Width="110" TextChanged="Changed"/>
+                            </StackPanel>
+                            <StackPanel Style="{StaticResource RowText}">
+                                <TextBlock Text="背景色" Style="{StaticResource RowTitle}"/>
+                                <TextBlock Text="选「自动」跟随颜色模式（浅色 #F3F3F3 / 深色 #202020），或输入 #RRGGBB" Style="{StaticResource RowDesc}"/>
+                            </StackPanel>
+                        </DockPanel>
+                        <WrapPanel x:Name="BgSwatches" Margin="0,10,0,0"/>
+                    </StackPanel>
+                </Border>
+                <Border Style="{StaticResource Card}">
+                    <DockPanel>
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Slider Width="220" VerticalAlignment="Center" IsSnapToTickEnabled="True" x:Name="SldOpacity" Minimum="0" Maximum="100" TickFrequency="1" ValueChanged="Changed"/>
+                            <TextBlock Style="{StaticResource ValueText}" Text="{Binding Value, ElementName=SldOpacity, StringFormat={}{0:0}%}"/>
+                        </StackPanel>
+                        <StackPanel Style="{StaticResource RowText}">
+                            <TextBlock Text="背景不透明度" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="越低越透明" Style="{StaticResource RowDesc}"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <StackPanel Style="{StaticResource RowText}">
+                            <TextBlock Text="左侧栏按钮" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="选择在左侧栏底部显示哪些按钮；电源按钮始终显示" Style="{StaticResource RowDesc}"/>
+                        </StackPanel>
+                        <WrapPanel Margin="0,10,0,0">
+                            <CheckBox x:Name="ChkRailUser" Content="用户文件夹" Margin="0,0,24,0" Checked="Changed" Unchecked="Changed"/>
+                            <CheckBox x:Name="ChkRailDocs" Content="文档" Margin="0,0,24,0" Checked="Changed" Unchecked="Changed"/>
+                            <CheckBox x:Name="ChkRailPics" Content="图片" Margin="0,0,24,0" Checked="Changed" Unchecked="Changed"/>
+                            <CheckBox x:Name="ChkRailSettings" Content="设置" Margin="0,0,24,0" Checked="Changed" Unchecked="Changed"/>
+                            <CheckBox Content="电源" IsChecked="True" IsEnabled="False"/>
+                        </WrapPanel>
+                    </StackPanel>
+                </Border>
+                <Border Style="{StaticResource Card}">
+                    <DockPanel>
+                        <CheckBox MinWidth="0" VerticalAlignment="Center" x:Name="ChkBlur" DockPanel.Dock="Right" Checked="Changed" Unchecked="Changed"/>
+                        <StackPanel Style="{StaticResource RowText}">
+                            <TextBlock Text="亚克力模糊" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="模糊窗口后面的内容（Win10 风格的毛玻璃）" Style="{StaticResource RowDesc}"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <DockPanel>
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button Content="选择图片…" Click="PickImage_Click" Margin="0,0,8,0"/>
+                                <Button Content="清除" Click="ClearImage_Click"/>
+                            </StackPanel>
+                            <StackPanel Style="{StaticResource RowText}">
+                                <TextBlock Text="背景图片" Style="{StaticResource RowTitle}"/>
+                                <TextBlock x:Name="TxtImage" Text="未设置" Style="{StaticResource RowDesc}" TextTrimming="CharacterEllipsis"/>
+                            </StackPanel>
+                        </DockPanel>
+                        <DockPanel Margin="0,12,0,0">
+                            <ComboBox x:Name="CmbImageFit" DockPanel.Dock="Right" Width="220" Margin="0,0,64,0" VerticalAlignment="Center" SelectionChanged="Changed">
+                                <ComboBoxItem Content="填充" Tag="Fill"/>
+                                <ComboBoxItem Content="适应" Tag="Fit"/>
+                                <ComboBoxItem Content="拉伸" Tag="Stretch"/>
+                                <ComboBoxItem Content="平铺" Tag="Tile"/>
+                                <ComboBoxItem Content="居中" Tag="Center"/>
+                            </ComboBox>
+                            <TextBlock Text="图片填充方式" VerticalAlignment="Center" Opacity="0.85"/>
+                        </DockPanel>
+                        <DockPanel Margin="0,12,0,0">
+                            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                <Slider Width="220" VerticalAlignment="Center" IsSnapToTickEnabled="True" x:Name="SldImageOpacity" Minimum="0" Maximum="100" TickFrequency="1" ValueChanged="Changed"/>
+                                <TextBlock Style="{StaticResource ValueText}" Text="{Binding Value, ElementName=SldImageOpacity, StringFormat={}{0:0}%}"/>
+                            </StackPanel>
+                            <TextBlock Text="图片不透明度" VerticalAlignment="Center" Opacity="0.85"/>
+                        </DockPanel>
+                    </StackPanel>
+                </Border>
+                <Border Style="{StaticResource Card}">
+                    <DockPanel>
+                        <ComboBox Width="220" VerticalAlignment="Center" x:Name="CmbGroupWidth" DockPanel.Dock="Right" SelectionChanged="Changed">
+                            <ComboBoxItem Content="3 个中磁贴" Tag="3"/>
+                            <ComboBoxItem Content="4 个中磁贴" Tag="4"/>
+                        </ComboBox>
+                        <StackPanel Style="{StaticResource RowText}">
+                            <TextBlock Text="分组宽度" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="每个分组一行可放几个中磁贴；开始屏幕宽度按分组栏对齐" Style="{StaticResource RowDesc}"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+                <Border Style="{StaticResource Card}">
+                    <DockPanel>
+                        <ComboBox Width="220" VerticalAlignment="Center" x:Name="CmbTileStyle" DockPanel.Dock="Right" SelectionChanged="Changed">
+                            <ComboBoxItem Content="透明，悬停显示背景（Windows 11）" Tag="Transparent"/>
+                            <ComboBoxItem Content="半透明玻璃卡片" Tag="Translucent"/>
+                            <ComboBoxItem Content="纯色（Windows 10）" Tag="Solid"/>
+                        </ComboBox>
+                        <StackPanel Style="{StaticResource RowText}">
+                            <TextBlock Text="磁贴样式" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="透明：和 Win11「已固定」一样只显示图标，悬停时出现背景；半透明：玻璃卡片。单独设了颜色的磁贴始终显示该颜色的半透明着色" Style="{StaticResource RowDesc}"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <StackPanel Style="{StaticResource RowText}">
+                            <TextBlock Text="磁贴默认颜色" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="作用于未单独设置颜色的磁贴；第一个色块为默认（纯色时用系统主题色，半透明时为玻璃卡片）" Style="{StaticResource RowDesc}"/>
+                        </StackPanel>
+                        <WrapPanel x:Name="TileSwatches" Margin="0,10,0,0"/>
+                    </StackPanel>
+                </Border>
+
+                <TextBlock Margin="2,20,0,0" Opacity="0.6" FontSize="12" TextWrapping="Wrap"
+                           Text="配置文件：%APPDATA%\TileStart\config.json　·　命令行参数 --settings 可直接打开本窗口"/>
+            </StackPanel>
+        </ScrollViewer>
+
+        <Border Grid.Row="1" Padding="28,12" BorderThickness="0,1,0,0"
+                BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+            <DockPanel>
+                <Button DockPanel.Dock="Right" Content="关闭" Width="96" Click="Close_Click" IsCancel="True"/>
+                <StackPanel Orientation="Horizontal">
+                    <ToggleButton x:Name="BtnPreview" Content="预览开始屏幕" Checked="Preview_Changed" Unchecked="Preview_Changed" Margin="0,0,8,0"/>
+                    <Button Content="恢复默认外观" Click="ResetAppearance_Click" Margin="0,0,8,0"/>
+                    <Button Content="打开配置文件夹" Click="OpenConfig_Click"/>
+                </StackPanel>
+            </DockPanel>
+        </Border>
+    </Grid>
+</Window>

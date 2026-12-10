@@ -1,0 +1,89 @@
+﻿; TileStart 安装脚本（Inno Setup 6）
+; 通常由仓库根目录的 build.ps1 调用：
+;   iscc /DAppVersion=1.0.0 /DSourceDir=..\publish /DOutputDir=..\dist installer\TileStart.iss
+
+#ifndef AppVersion
+  #define AppVersion "1.0.0"
+#endif
+#ifndef SourceDir
+  #define SourceDir "..\publish"
+#endif
+#ifndef OutputDir
+  #define OutputDir "..\dist"
+#endif
+
+#define AppName "TileStart"
+#define AppExe  "TileStart.exe"
+
+[Setup]
+AppId={{6C1E7F0A-3B52-4E8D-9A41-2F7D5C8B1E93}
+AppName={#AppName}
+AppVersion={#AppVersion}
+AppVerName={#AppName} {#AppVersion}
+AppPublisher=TileStart contributors
+VersionInfoVersion={#AppVersion}
+DefaultDirName={autopf}\{#AppName}
+DefaultGroupName={#AppName}
+DisableProgramGroupPage=yes
+; 默认按当前用户安装（无需管理员），安装时可选择为所有用户安装
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.17763
+OutputDir={#OutputDir}
+OutputBaseFilename={#AppName}-{#AppVersion}-win-x64-setup
+SetupIconFile=..\src\TileStart\app.ico
+UninstallDisplayIcon={app}\{#AppExe}
+UninstallDisplayName={#AppName}
+Compression=lzma2/max
+SolidCompression=yes
+WizardStyle=modern
+CloseApplications=yes
+RestartApplications=no
+
+[Languages]
+Name: "chinesesimplified"; MessagesFile: "Languages\ChineseSimplified.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "autostart"; Description: "开机自动启动 TileStart"; GroupDescription: "其他:"
+
+[Files]
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"
+Name: "{group}\{#AppName} 设置"; Filename: "{app}\{#AppExe}"; Parameters: "--settings"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
+
+[Registry]
+; 与程序内“开机自动启动”开关使用同一个注册表值
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "TileStart"; ValueData: """{app}\{#AppExe}"" --background"; Tasks: autostart; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "TileStart"; Flags: dontcreatekey uninsdeletevalue
+
+[Run]
+Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+procedure KillTileStart();
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#AppExe}', '', SW_HIDE,
+       ewWaitUntilTerminated, ResultCode);
+  Sleep(300);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  KillTileStart();
+  Result := '';
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  KillTileStart();
+  Result := True;
+end;

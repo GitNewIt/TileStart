@@ -1,0 +1,262 @@
+using System.IO;
+using System.Windows;
+using System.Windows.Interop;
+using Drawing = System.Drawing;
+using WinForms = System.Windows.Forms;
+
+namespace TileStart;
+
+public partial class App : Application
+{
+    const string MutexName = "TileStart.SingleInstance.Mutex";
+    const string ShowEventName = "TileStart.Show.Event";
+    const int HotkeyId = 0x5157;
+
+    Mutex? mutex;
+    EventWaitHandle? showEvent;
+    WinForms.NotifyIcon? tray;
+    StartWindow? win;
+    WinKeyHook? hook;
+    StartButtonHook? startHook;
+    AppConfig cfg = null!;
+    SettingsWindow? settings;
+    IntPtr hwnd;
+
+    protected override void OnStartup(StartupEventArgs e)
+    {
+        base.OnStartup(e);
+
+        mutex = new Mutex(true, MutexName, out bool created);
+        if (!created)
+        {
+            // 已在运行：通知原实例显示开始屏幕
+            try { EventWaitHandle.OpenExisting(ShowEventName).Set(); } catch { }
+            Shutdown();
+            return;
+        }
+        showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
+        ThreadPool.RegisterWaitForSingleObject(showEvent,
+            (_, _) => Dispatcher.BeginInvoke(() => win?.ShowStart()), null, -1, false);
+
+        DispatcherUnhandledException += (_, ex) => { Log(ex.Exception); ex.Handled = true; };
+
+        cfg = ConfigStore.Load();
+        win = new StartWindow(cfg)
+        {
+            DefaultAnchor = KeyboardAnchor,
+            OpenSettings = ShowSettings,
+            ExitApp = Shutdown,
+        };
+        win.SizeCommitted += () => settings?.SyncSize();
+        hwnd = new WindowInteropHelper(win).EnsureHandle();
+        HwndSource.FromHwnd(hwnd)!.AddHook(WndProc);
+
+        RegisterHotkey();
+
+        hook = new WinKeyHook { Enabled = cfg.TakeOverWinKey };
+        hook.WinTapped += () => Dispatcher.BeginInvoke(() => win.Toggle());
+        hook.Install();
+
+        startHook = new StartButtonHook { Enabled = cfg.TakeOverStartButton };
+        // 点击哪块显示器上的开始按钮，就在那块显示器弹出
+        startHook.StartClicked += btn => Dispatcher.BeginInvoke(() =>
+            win.Toggle(new ShowAnchor(Monitors.FromHandle(Monitors.HandleFromRect(btn)), btn)));
+        // 点击开始菜单以外的桌面或其他窗口时自动关闭（弥补 Topmost/前台锁导致 Deactivated 不触发的情况）
+        startHook.GlobalMouseDown += OnGlobalMouseDown;
+        startHook.Install();
+
+        var live = new LiveTileService(cfg, () => win.IsVisible);
+        win.Live = live;
+        live.Start();
+
+        // 系统切换浅色 / 深色、主题色时刷新外观
+        Microsoft.Win32.SystemEvents.UserPreferenceChanged += (_, ev) =>
+        {
+            if (ev.Category is Microsoft.Win32.UserPreferenceCategory.General or Microsoft.Win32.UserPreferenceCategory.Color)
+                Dispatcher.BeginInvoke(() => win?.ApplyAppearance());
+        };
+
+        CreateTray();
+        _ = win.RefreshAppsAsync();
+
+        if (e.Args.Contains("--settings")) ShowSettings();
+        else if (!e.Args.Contains("--background")) win.ShowStart();
+    }
+
+    /// <summary>全局鼠标按下时判断是否点在开始菜单窗口（及本进程菜单/弹窗）外部，若是则自动关闭</summary>
+    void OnGlobalMouseDown(int x, int y)
+    {
+        if (win == null || !win.CanAutoDismiss || hwnd == IntPtr.Zero) return;
+        // 1. 点在开始菜单主窗口矩形内：忽略
+        if (Native.GetWindowRect(hwnd, out var r) && x >= r.l && x < r.r && y >= r.t && y < r.b) return;
+        // 2. 点在本进程的其他窗口内（如右键 ContextMenu、子菜单、设置窗口、弹窗）：忽略
+        var hit = Native.WindowFromPoint(new Native.POINT { x = x, y = y });
+        if (hit != IntPtr.Zero)
+        {
+            Native.GetWindowThreadProcessId(hit, out uint pid);
+            if (pid == Environment.ProcessId) return;
+        }
+        // 3. 点在桌面或其他程序窗口上：切回 UI 线程关闭开始菜单
+        Dispatcher.BeginInvoke(() => win?.DismissByOutsideClick());
+    }
+
+    /// <summary>Win 键 / 热键 / 托盘：按设置选择鼠标所在显示器或主显示器，并带上该显示器的开始按钮位置</summary>
+    ShowAnchor KeyboardAnchor()
+    {
+        var mon = cfg.WinKeyMonitor == "Primary" ? Monitors.Primary() : Monitors.AtCursor();
+        return new ShowAnchor(mon, startHook?.ButtonOnMonitor(mon.Handle));
+    }
+
+    void ShowSettings()
+    {
+        if (settings != null)
+        {
+            if (settings.WindowState == WindowState.Minimized) settings.WindowState = WindowState.Normal;
+            settings.Activate();
+            return;
+        }
+        settings = new SettingsWindow(cfg, ApplySettings, () => hotkeyOk, on =>
+        {
+            if (win == null) return;
+            win.KeepOpen = on;
+            if (on)
+            {
+                // 在设置窗口所在的显示器上预览
+                var h = new WindowInteropHelper(settings!).Handle;
+                var mon = Monitors.FromHandle(Monitors.HandleFromRect(WindowRect(h)));
+                win.ShowStart(new ShowAnchor(mon, startHook?.ButtonOnMonitor(mon.Handle)));
+            }
+            else win.HideStart();
+        });
+        settings.Closed += (_, _) => settings = null;
+        settings.Show();
+        settings.Activate();
+    }
+
+    string? registeredHotkey;
+    bool hotkeyOk;
+
+    /// <summary>注册（或重新注册）全局快捷键；返回是否成功</summary>
+    void RegisterHotkey()
+    {
+        if (registeredHotkey == cfg.Hotkey) return;
+        Native.UnregisterHotKey(hwnd, HotkeyId);
+        registeredHotkey = cfg.Hotkey;
+        hotkeyOk = HotkeyText.TryParse(cfg.Hotkey, out var mods, out var vk)
+                   && Native.RegisterHotKey(hwnd, HotkeyId, mods | Native.MOD_NOREPEAT, vk);
+        if (!hotkeyOk && !string.IsNullOrWhiteSpace(cfg.Hotkey))
+            Log(new Exception($"快捷键 {cfg.Hotkey} 注册失败（可能已被其他程序占用）"));
+    }
+
+    void ApplySettings()
+    {
+        RegisterHotkey();
+        if (tray != null) tray.Visible = cfg.ShowTrayIcon;
+        if (hook != null) hook.Enabled = cfg.TakeOverWinKey;
+        if (startHook != null) startHook.Enabled = cfg.TakeOverStartButton;
+        win?.ApplyAppearance();
+        win?.Relayout();
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool GetWindowRect(IntPtr h, out RECT r);
+    struct RECT { public int l, t, r, b; }
+
+    static Rect32 WindowRect(IntPtr h)
+    {
+        GetWindowRect(h, out var r);
+        return new Rect32(r.l, r.t, r.r, r.b);
+    }
+
+    IntPtr WndProc(IntPtr h, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == Native.WM_HOTKEY && wParam.ToInt32() == HotkeyId)
+        {
+            win?.Toggle();
+            handled = true;
+        }
+        return IntPtr.Zero;
+    }
+
+    void CreateTray()
+    {
+        tray = new WinForms.NotifyIcon
+        {
+            Icon = LoadTrayIcon(),
+            Text = "TileStart - 单击 Win 键 / 开始按钮，或 Ctrl+Alt+Space",
+            Visible = cfg.ShowTrayIcon,
+        };
+        tray.MouseClick += (_, ev) =>
+        {
+            if (ev.Button == WinForms.MouseButtons.Left) win?.ShowStart();
+        };
+        // 右键：与开始屏幕同款的 WPF 菜单（Win11 圆角 + 图标，跟随主题）
+        tray.MouseUp += (_, ev) =>
+        {
+            if (ev.Button == WinForms.MouseButtons.Right) ShowTrayMenu();
+        };
+    }
+
+    System.Windows.Controls.ContextMenu? trayMenu;
+
+    void ShowTrayMenu()
+    {
+        if (trayMenu is { IsOpen: true }) { trayMenu.IsOpen = false; return; }
+        var menu = new System.Windows.Controls.ContextMenu { Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint };
+        menu.Items.Add(StartWindow.MI("打开开始屏幕", () => win?.ShowStart(), glyph: "\uECA5"));
+        menu.Items.Add(new System.Windows.Controls.Separator());
+        menu.Items.Add(StartWindow.MI("设置…", ShowSettings, glyph: "\uE713"));
+        menu.Items.Add(StartWindow.MI("刷新应用列表", () => _ = win?.RefreshAppsAsync(), glyph: "\uE72C"));
+        menu.Items.Add(StartWindow.MI("打开配置文件夹", () =>
+        {
+            Directory.CreateDirectory(ConfigStore.Dir);
+            Launcher.Launch(ConfigStore.Dir);
+        }, glyph: "\uE838"));
+        menu.Items.Add(new System.Windows.Controls.Separator());
+        menu.Items.Add(StartWindow.MI("退出", Shutdown, glyph: "\uE7E8"));
+        win?.ThemeMenu(menu);
+        // 菜单浮层必须成为前台窗口，否则点别处时不会自动关闭
+        menu.Opened += (_, _) =>
+        {
+            if (System.Windows.PresentationSource.FromVisual(menu) is HwndSource src)
+                Native.ForceForeground(src.Handle);
+        };
+        menu.Closed += (_, _) => { if (trayMenu == menu) trayMenu = null; };
+        trayMenu = menu;
+        menu.IsOpen = true;
+    }
+
+    static bool SafeAutoStart()
+    {
+        try { return AutoStart.IsEnabled; } catch { return false; }
+    }
+
+    /// <summary>与窗口 / exe 同一个 app.ico，按系统小图标尺寸取最合适的一帧</summary>
+    static Drawing.Icon LoadTrayIcon()
+    {
+        using var stream = GetResourceStream(new Uri("pack://application:,,,/app.ico")).Stream;
+        return new Drawing.Icon(stream, WinForms.SystemInformation.SmallIconSize);
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        hook?.Dispose();
+        startHook?.Dispose();
+        if (hwnd != IntPtr.Zero) Native.UnregisterHotKey(hwnd, HotkeyId);
+        if (tray != null) { tray.Visible = false; tray.Dispose(); }
+        if (win != null) ConfigStore.Save(cfg);
+        showEvent?.Dispose();
+        mutex?.Dispose();
+        base.OnExit(e);
+    }
+
+    public static void Log(Exception ex)
+    {
+        try
+        {
+            Directory.CreateDirectory(ConfigStore.Dir);
+            File.AppendAllText(Path.Combine(ConfigStore.Dir, "error.log"), $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {ex}\n\n");
+        }
+        catch { }
+    }
+}
