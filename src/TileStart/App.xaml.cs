@@ -83,7 +83,8 @@ public partial class App : Application
         else if (!e.Args.Contains("--background")) win.ShowStart();
     }
 
-    /// <summary>全局鼠标按下时判断是否点在开始菜单窗口（及本进程菜单/弹窗）外部，若是则自动关闭</summary>
+    /// <summary>全局鼠标按下时判断是否点在开始菜单窗口（及本进程菜单/弹窗）外部，若是则自动关闭。
+    /// 在鼠标钩子线程上调用：只做只读判断，关闭操作切回 UI 线程</summary>
     void OnGlobalMouseDown(int x, int y)
     {
         if (win == null || !win.CanAutoDismiss || hwnd == IntPtr.Zero) return;
