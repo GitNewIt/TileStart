@@ -66,6 +66,7 @@ public partial class SettingsWindow : Window
     void LoadValues()
     {
         ChkAutoStart.IsChecked = SafeAutoStart();
+        ChkContextMenu.IsChecked = SafeContextMenu();
         ChkTrayIcon.IsChecked = cfg.ShowTrayIcon;
         ChkWinKey.IsChecked = cfg.TakeOverWinKey;
         ChkStartButton.IsChecked = cfg.TakeOverStartButton;
@@ -74,10 +75,7 @@ public partial class SettingsWindow : Window
         SelectByTag(CmbStyle, cfg.Style);
         SelectByTag(CmbTheme, cfg.Theme);
         SelectByTag(CmbTileStyle, cfg.TileStyle);
-        SelectByTag(CmbGroupWidth, cfg.GroupMediumTiles == 4 ? "4" : "3");
         SldMargin.Value = cfg.Margin;
-        SldWidth.Value = cfg.Width;
-        SldHeight.Value = cfg.Height;
         TxtBgColor.Text = cfg.BackgroundColor ?? "";
         SldOpacity.Value = Math.Round(cfg.BackgroundOpacity * 100);
         ChkBlur.IsChecked = cfg.BlurBackground;
@@ -99,6 +97,11 @@ public partial class SettingsWindow : Window
         try { return AutoStart.IsEnabled; } catch { return false; }
     }
 
+    static bool SafeContextMenu()
+    {
+        try { return ShellContextMenu.IsEnabled; } catch { return false; }
+    }
+
     static void SelectByTag(ComboBox cb, string tag)
     {
         cb.SelectedItem = cb.Items.Cast<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == tag) ?? cb.Items[0];
@@ -115,6 +118,20 @@ public partial class SettingsWindow : Window
             try { AutoStart.IsEnabled = ChkAutoStart.IsChecked == true; }
             catch (Exception ex) { App.Log(ex); }
         }
+        else if (sender == ChkContextMenu)
+        {
+            try { ShellContextMenu.IsEnabled = ChkContextMenu.IsChecked == true; }
+            catch (Exception ex)
+            {
+                App.Log(ex);
+                // 写入或删除注册表失败时，同步回真实状态并提示用户
+                loading = true;
+                ChkContextMenu.IsChecked = SafeContextMenu();
+                loading = false;
+                MessageBox.Show($"更新右键菜单失败：{ex.Message}", "TileStart", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            return;
+        }
 
         cfg.ShowTrayIcon = ChkTrayIcon.IsChecked == true;
         cfg.TakeOverWinKey = ChkWinKey.IsChecked == true;
@@ -124,10 +141,7 @@ public partial class SettingsWindow : Window
         cfg.Style = TagOf(CmbStyle);
         cfg.Theme = TagOf(CmbTheme);
         cfg.TileStyle = TagOf(CmbTileStyle);
-        cfg.GroupMediumTiles = TagOf(CmbGroupWidth) == "4" ? 4 : 3;
         cfg.Margin = SldMargin.Value;
-        cfg.Width = SldWidth.Value;
-        cfg.Height = SldHeight.Value;
         if (string.IsNullOrWhiteSpace(TxtBgColor.Text)) cfg.BackgroundColor = null; // 自动
         else if (ThemeHelper.ParseColor(TxtBgColor.Text) != null) cfg.BackgroundColor = TxtBgColor.Text.Trim();
         cfg.BackgroundOpacity = SldOpacity.Value / 100;
@@ -148,15 +162,6 @@ public partial class SettingsWindow : Window
         applied();
         saveTimer.Stop();
         saveTimer.Start();
-    }
-
-    /// <summary>开始屏幕被拖拽调整大小后，同步宽高滑块（不触发保存）</summary>
-    public void SyncSize()
-    {
-        loading = true;
-        SldWidth.Value = cfg.Width;
-        SldHeight.Value = cfg.Height;
-        loading = false;
     }
 
     // ---------------- 快捷键 ----------------

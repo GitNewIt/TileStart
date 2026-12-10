@@ -208,9 +208,6 @@ public partial class StartWindow : Window
         Native.DwmSetWindowAttribute(h, 13 /* DWMWA_CLOAK */, ref v, sizeof(int));
     }
 
-    /// <summary>拖拽边缘调整大小结束后触发（设置中心据此同步宽高）</summary>
-    public event Action? SizeCommitted;
-
     const uint SWP_NOZORDER = 0x4, SWP_NOSIZE = 0x1;
     const int WM_NCHITTEST = 0x0084, WM_NCLBUTTONDOWN = 0x00A1, WM_SETCURSOR = 0x0020,
               HTLEFT = 10, HTRIGHT = 11, HTTOP = 12, HTTOPLEFT = 13, HTTOPRIGHT = 14,
@@ -325,7 +322,6 @@ public partial class StartWindow : Window
         SnapWidthToGroups(); // 宽度收到最右侧有分组的那一栏
         ConfigStore.Save(cfg);
         Relayout();
-        SizeCommitted?.Invoke();
     }
 
     GroupsPanel? hookedGroupsPanel;
@@ -716,7 +712,6 @@ public partial class StartWindow : Window
                 SnapWidthToGroups();
                 ConfigStore.Save(cfg);
                 Relayout();
-                SizeCommitted?.Invoke();
             });
         }
         appliedGroupCells = TileLayout.GroupCells;
@@ -1207,6 +1202,44 @@ public partial class StartWindow : Window
         foreach (var a in allApps) a.IsPinned = a.Target != null && pinned.Contains(a.Target);
     }
 
+    /// <summary>从外部（如资源管理器右键菜单）固定程序、快捷方式或文件夹，并弹出开始屏幕高亮提示</summary>
+    public void PinFromExternal(string rawPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath)) return;
+        string path = rawPath.Trim().Trim('"');
+        if (string.IsNullOrWhiteSpace(path)) return;
+
+        // 统一去掉普通文件夹末尾的反斜杠（根目录如 C:\ 保留），避免同一路径重复固定
+        bool isDir = Directory.Exists(path);
+        bool isFile = !isDir && File.Exists(path);
+        if (!isDir && !isFile) return;
+
+        if (isDir)
+            path = Path.TrimEndingDirectorySeparator(path);
+
+        ShowStart();
+
+        // 若已固定过，则直接滚动并闪烁已有磁贴，不重复添加
+        foreach (var g in cfg.Groups)
+        {
+            var existing = g.Tiles.FirstOrDefault(t =>
+                t.Kind == TileKind.App && string.Equals(t.Target, path, StringComparison.OrdinalIgnoreCase));
+            if (existing != null)
+            {
+                RevealTile(g, existing);
+                return;
+            }
+        }
+
+        string name = isDir
+            ? new DirectoryInfo(path).Name
+            : Path.GetFileNameWithoutExtension(path);
+        if (string.IsNullOrWhiteSpace(name))
+            name = Path.GetFileName(path);
+
+        Pin(name, path);
+    }
+
     void Pin(string title, string target)
     {
         if (IsPinned(target)) return; // 已固定，不重复添加
@@ -1526,7 +1559,7 @@ public partial class StartWindow : Window
         SnapWidthToGroups();
         ConfigStore.Save(cfg);
         RefreshPinned();
-        if (cfg.Width != oldWidth) { Relayout(); SizeCommitted?.Invoke(); }
+        if (cfg.Width != oldWidth) Relayout();
     }
 
     /// <summary>拖拽期间持续触发（即使鼠标在不接受放置的区域）：移动影像、自定义光标、边缘自动滚动</summary>

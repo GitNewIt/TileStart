@@ -529,3 +529,61 @@ public static class AutoStart
         }
     }
 }
+
+/// <summary>
+/// 管理当前用户（HKCU）下的资源管理器右键菜单「固定到 TileStart 开始屏幕」，无需管理员权限。
+/// 关联类型：可执行程序（.exe）、快捷方式（.lnk）和文件夹（Directory）。
+/// </summary>
+public static class ShellContextMenu
+{
+    const string MenuText = "固定到 TileStart 开始屏幕";
+    const string VerbName = "TileStartPin";
+
+    // HKCU\Software\Classes 下的三个目标壳层注册路径
+    static readonly string[] SubKeys =
+    [
+        $@"Software\Classes\exefile\shell\{VerbName}",
+        $@"Software\Classes\lnkfile\shell\{VerbName}",
+        $@"Software\Classes\Directory\shell\{VerbName}",
+    ];
+
+    public static bool IsEnabled
+    {
+        get
+        {
+            foreach (var path in SubKeys)
+            {
+                using var k = Registry.CurrentUser.OpenSubKey(path + @"\command");
+                if (k?.GetValue(null) is not string cmd || string.IsNullOrWhiteSpace(cmd))
+                    return false;
+            }
+            return true;
+        }
+        set
+        {
+            if (value)
+            {
+                string? exe = Environment.ProcessPath;
+                if (string.IsNullOrWhiteSpace(exe))
+                    throw new InvalidOperationException("无法获取当前程序路径");
+
+                string icon = $"\"{exe}\",0";
+                string command = $"\"{exe}\" --pin \"%1\"";
+
+                foreach (var path in SubKeys)
+                {
+                    using var k = Registry.CurrentUser.CreateSubKey(path);
+                    k.SetValue(null, MenuText);
+                    k.SetValue("Icon", icon);
+                    using var cmdKey = k.CreateSubKey("command");
+                    cmdKey.SetValue(null, command);
+                }
+            }
+            else
+            {
+                foreach (var path in SubKeys)
+                    Registry.CurrentUser.DeleteSubKeyTree(path, throwOnMissingSubKey: false);
+            }
+        }
+    }
+}

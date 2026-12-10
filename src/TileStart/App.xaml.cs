@@ -1,4 +1,6 @@
 using System.IO;
+using System.IO.Pipes;
+using System.Text;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -11,10 +13,12 @@ public partial class App : Application
 {
     const string MutexName = "TileStart.SingleInstance.Mutex";
     const string ShowEventName = "TileStart.Show.Event";
+    const string IpcPipeName = "TileStart.Ipc.Pipe";
     const int HotkeyId = 0x5157;
 
     Mutex? mutex;
     EventWaitHandle? showEvent;
+    CancellationTokenSource? ipcCts;
     WinForms.NotifyIcon? tray;
     StartWindow? win;
     WinKeyHook? hook;
@@ -30,17 +34,23 @@ public partial class App : Application
 
         base.OnStartup(e);
 
+        string? pinPath = TryGetPinPath(e.Args);
+
         mutex = new Mutex(true, MutexName, out bool created);
         if (!created)
         {
-            // 已在运行：通知原实例显示开始屏幕
-            try { EventWaitHandle.OpenExisting(ShowEventName).Set(); } catch { }
+            // 已在运行：若带 --pin 参数则通过命名管道转发给原实例，否则通知原实例显示开始屏幕
+            if (!string.IsNullOrWhiteSpace(pinPath))
+                SendPinToRunningInstance(pinPath);
+            else
+                try { EventWaitHandle.OpenExisting(ShowEventName).Set(); } catch { }
             Shutdown();
             return;
         }
         showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
         ThreadPool.RegisterWaitForSingleObject(showEvent,
             (_, _) => Dispatcher.BeginInvoke(() => win?.ShowStart()), null, -1, false);
+        StartIpcServer();
 
         DispatcherUnhandledException += (_, ex) => { Log(ex.Exception); ex.Handled = true; };
 
@@ -51,7 +61,6 @@ public partial class App : Application
             OpenSettings = ShowSettings,
             ExitApp = Shutdown,
         };
-        win.SizeCommitted += () => settings?.SyncSize();
         hwnd = new WindowInteropHelper(win).EnsureHandle();
         HwndSource.FromHwnd(hwnd)!.AddHook(WndProc);
 
@@ -81,9 +90,74 @@ public partial class App : Application
 
         CreateTray();
 
-        if (e.Args.Contains("--settings")) ShowSettings();
+        if (!string.IsNullOrWhiteSpace(pinPath)) win.PinFromExternal(pinPath);
+        else if (e.Args.Contains("--settings")) ShowSettings();
         else if (!e.Args.Contains("--background")) win.ShowStart();
         else win.ScheduleIdleTrim();
+    }
+
+    /// <summary>从命令行参数中解析 --pin &lt;路径&gt;，并修正 Windows 对根目录 \"C:\\\" 的转义</summary>
+    static string? TryGetPinPath(string[] args)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+        {
+            if (string.Equals(args[i], "--pin", StringComparison.OrdinalIgnoreCase))
+            {
+                string raw = args[i + 1].Trim();
+                // Windows 命令行中 "%1" 遇到根目录如 C:\ 会变成 "C:\""，被解析成 C:"
+                if (raw.EndsWith('"'))
+                    raw = raw.Length == 3 && raw[1] == ':' ? raw[..2] + "\\" : raw.TrimEnd('"');
+                return string.IsNullOrWhiteSpace(raw) ? null : raw;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>将右键菜单传入的路径通过命名管道发送给已在运行的 TileStart 实例</summary>
+    static void SendPinToRunningInstance(string path)
+    {
+        try
+        {
+            using var client = new NamedPipeClientStream(".", IpcPipeName, PipeDirection.Out, PipeOptions.CurrentUserOnly);
+            client.Connect(2000);
+            using var writer = new StreamWriter(client, new UTF8Encoding(false)) { AutoFlush = true };
+            writer.WriteLine("PIN|" + path);
+        }
+        catch (Exception ex) { Log(ex); }
+    }
+
+    /// <summary>后台监听命名管道，接收来自外部（如资源管理器右键菜单）的固定请求</summary>
+    void StartIpcServer()
+    {
+        ipcCts = new CancellationTokenSource();
+        var ct = ipcCts.Token;
+        _ = Task.Run(async () =>
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    await using var server = new NamedPipeServerStream(
+                        IpcPipeName, PipeDirection.In, 1, PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                    await server.WaitForConnectionAsync(ct);
+                    using var reader = new StreamReader(server, Encoding.UTF8);
+                    string? line = await reader.ReadLineAsync(ct);
+                    if (line != null && line.StartsWith("PIN|", StringComparison.Ordinal))
+                    {
+                        string path = line[4..];
+                        if (!string.IsNullOrWhiteSpace(path))
+                            _ = Dispatcher.BeginInvoke(() => win?.PinFromExternal(path));
+                    }
+                }
+                catch (OperationCanceledException) { break; }
+                catch (Exception ex)
+                {
+                    Log(ex);
+                    try { await Task.Delay(300, ct); } catch (OperationCanceledException) { break; }
+                }
+            }
+        }, ct);
     }
 
     /// <summary>全局鼠标按下时判断是否点在开始菜单窗口（及本进程菜单/弹窗）外部，若是则自动关闭。
@@ -249,6 +323,8 @@ public partial class App : Application
         if (hwnd != IntPtr.Zero) Native.UnregisterHotKey(hwnd, HotkeyId);
         if (tray != null) { tray.Visible = false; tray.Dispose(); }
         if (win != null) ConfigStore.Save(cfg);
+        ipcCts?.Cancel();
+        ipcCts?.Dispose();
         showEvent?.Dispose();
         mutex?.Dispose();
         base.OnExit(e);

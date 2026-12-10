@@ -60,6 +60,15 @@
                 </Border>
                 <Border Style="{StaticResource Card}">
                     <DockPanel>
+                        <CheckBox MinWidth="0" VerticalAlignment="Center" x:Name="ChkContextMenu" DockPanel.Dock="Right" Checked="Changed" Unchecked="Changed"/>
+                        <StackPanel Style="{StaticResource RowText}">
+                            <TextBlock Text="添加到右键菜单（固定到开始屏幕）" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="在快捷方式（.lnk）、程序（.exe）和文件夹的右键菜单中添加「固定到 TileStart 开始屏幕」（Win11 需点「显示更多选项」）" Style="{StaticResource RowDesc}"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+                <Border Style="{StaticResource Card}">
+                    <DockPanel>
                         <CheckBox MinWidth="0" VerticalAlignment="Center" x:Name="ChkTrayIcon" DockPanel.Dock="Right" Checked="Changed" Unchecked="Changed"/>
                         <StackPanel Style="{StaticResource RowText}">
                             <TextBlock Text="显示托盘图标" Style="{StaticResource RowTitle}"/>
@@ -98,8 +107,8 @@
                     </DockPanel>
                 </Border>
 
-                <!-- ================= 位置与大小 ================= -->
-                <TextBlock Text="位置与大小" Style="{StaticResource Section}"/>
+                <!-- ================= 位置 ================= -->
+                <TextBlock Text="位置" Style="{StaticResource Section}"/>
                 <Border Style="{StaticResource Card}">
                     <DockPanel>
                         <ComboBox Width="220" VerticalAlignment="Center" x:Name="CmbAlign" DockPanel.Dock="Right" SelectionChanged="Changed">
@@ -135,29 +144,6 @@
                         </StackPanel>
                         <StackPanel Style="{StaticResource RowText}">
                             <TextBlock Text="与任务栏的间距" Style="{StaticResource RowTitle}"/>
-                        </StackPanel>
-                    </DockPanel>
-                </Border>
-                <Border Style="{StaticResource Card}">
-                    <DockPanel>
-                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                            <Slider Width="220" VerticalAlignment="Center" IsSnapToTickEnabled="True" x:Name="SldWidth" Minimum="560" Maximum="3000" TickFrequency="10" ValueChanged="Changed"/>
-                            <TextBlock Style="{StaticResource ValueText}" Text="{Binding Value, ElementName=SldWidth, StringFormat={}{0:0}}"/>
-                        </StackPanel>
-                        <StackPanel Style="{StaticResource RowText}">
-                            <TextBlock Text="宽度" Style="{StaticResource RowTitle}"/>
-                            <TextBlock Text="也可以直接拖拽开始屏幕的边缘调整；超出显示器工作区时自动收缩" Style="{StaticResource RowDesc}"/>
-                        </StackPanel>
-                    </DockPanel>
-                </Border>
-                <Border Style="{StaticResource Card}">
-                    <DockPanel>
-                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                            <Slider Width="220" VerticalAlignment="Center" IsSnapToTickEnabled="True" x:Name="SldHeight" Minimum="380" Maximum="2000" TickFrequency="10" ValueChanged="Changed"/>
-                            <TextBlock Style="{StaticResource ValueText}" Text="{Binding Value, ElementName=SldHeight, StringFormat={}{0:0}}"/>
-                        </StackPanel>
-                        <StackPanel Style="{StaticResource RowText}">
-                            <TextBlock Text="高度" Style="{StaticResource RowTitle}"/>
                         </StackPanel>
                     </DockPanel>
                 </Border>
@@ -270,18 +256,6 @@
                             <TextBlock Text="图片不透明度" VerticalAlignment="Center" Opacity="0.85"/>
                         </DockPanel>
                     </StackPanel>
-                </Border>
-                <Border Style="{StaticResource Card}">
-                    <DockPanel>
-                        <ComboBox Width="220" VerticalAlignment="Center" x:Name="CmbGroupWidth" DockPanel.Dock="Right" SelectionChanged="Changed">
-                            <ComboBoxItem Content="3 个中磁贴" Tag="3"/>
-                            <ComboBoxItem Content="4 个中磁贴" Tag="4"/>
-                        </ComboBox>
-                        <StackPanel Style="{StaticResource RowText}">
-                            <TextBlock Text="分组宽度" Style="{StaticResource RowTitle}"/>
-                            <TextBlock Text="每个分组一行可放几个中磁贴；开始屏幕宽度按分组栏对齐" Style="{StaticResource RowDesc}"/>
-                        </StackPanel>
-                    </DockPanel>
                 </Border>
                 <Border Style="{StaticResource Card}">
                     <DockPanel>

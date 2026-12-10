@@ -62,6 +62,10 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 ; 与程序内“开机自动启动”开关使用同一个注册表值
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "TileStart"; ValueData: """{app}\{#AppExe}"" --background"; Tasks: autostart; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "TileStart"; Flags: dontcreatekey uninsdeletevalue
+; 卸载时一并清理程序内添加的资源管理器右键菜单
+Root: HKCU; Subkey: "Software\Classes\exefile\shell\TileStartPin"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\lnkfile\shell\TileStartPin"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\TileStartPin"; Flags: dontcreatekey uninsdeletekey
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
