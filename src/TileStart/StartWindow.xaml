@@ -248,6 +248,7 @@
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
+            <EventSetter Event="Loaded" Handler="AppItem_Loaded"/>
             <EventSetter Event="PreviewMouseLeftButtonDown" Handler="AppItem_MouseDown"/>
             <EventSetter Event="PreviewMouseMove" Handler="AppItem_MouseMove"/>
             <EventSetter Event="PreviewMouseLeftButtonUp" Handler="AppItem_MouseUp"/>

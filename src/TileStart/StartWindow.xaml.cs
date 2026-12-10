@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -30,6 +31,8 @@ public partial class StartWindow : Window
     readonly AppConfig cfg;
     ObservableCollection<AppNode> appItems = new();
     List<AppNode> appRoots = new(), allApps = new();
+    bool appsLoaded, appsLoading, listIconsCleared;
+    DispatcherTimer? idleTrimTimer;
     int dialogDepth;
     ContextMenu? openMenu;
 
@@ -105,8 +108,14 @@ public partial class StartWindow : Window
 
     public void ShowStart(ShowAnchor? anchor = null)
     {
+        idleTrimTimer?.Stop();
         RefreshPinned();
         if (!IsVisible && listPeek) { listPeek = false; ApplyListState(); }
+        if (!ListHidden)
+        {
+            if (!appsLoaded) _ = EnsureAppsLoadedAsync();
+            else if (listIconsCleared) EnsureVisibleAppIcons();
+        }
         anchor = ResolveAnchor(anchor);
         currentAnchor = anchor;
         var rect = ComputeRect(anchor);
@@ -121,13 +130,13 @@ public partial class StartWindow : Window
 
         SearchBox.Text = "";
         LetterOverlay.Visibility = Visibility.Collapsed;
-        Live?.Update();
         // 分层窗口显示时会先贴出上次隐藏前的旧画面、亚克力模糊也比 WPF 内容早出现；
         // 所以先用 DWM 隐身（cloak）显示，等内容画好后再取消隐身并开始滑入
         Cloak(true);
         Place(rect);           // 先移到目标显示器（触发 DPI 切换）
         Show();
         shown = true;
+        Live?.Start();
         Place(rect);           // DPI 切换后再精确定位
         Activate();
         Native.ForceForeground(Hwnd);
@@ -145,9 +154,49 @@ public partial class StartWindow : Window
         StopSlide();
         CloseOpenMenus();
         CloseUndo();
+        Live?.Stop();
+        DragGhost.Visibility = Visibility.Collapsed;
+        DragGhost.Source = null;
         if (listClock != null) ApplyListState(); // 动画中途隐藏：直接到终态
         Hide();
         ConfigStore.Save(cfg);
+        ScheduleIdleTrim();
+    }
+
+    /// <summary>窗口隐藏 5 秒后仍处于后台时，释放应用列表临时图标并裁剪进程工作集</summary>
+    public void ScheduleIdleTrim()
+    {
+        idleTrimTimer ??= new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+        idleTrimTimer.Stop();
+        idleTrimTimer.Tick -= IdleTrim_Tick;
+        idleTrimTimer.Tick += IdleTrim_Tick;
+        idleTrimTimer.Start();
+    }
+
+    void IdleTrim_Tick(object? sender, EventArgs e)
+    {
+        idleTrimTimer?.Stop();
+        if (IsVisible || KeepOpen) return;
+        TrimMemoryWhenIdle();
+    }
+
+    void TrimMemoryWhenIdle()
+    {
+        // 清理应用列表的临时图标缓存（磁贴图标保留在常驻缓存中，下次打开仍瞬间显示）
+        if (appsLoaded)
+        {
+            foreach (var a in allApps) a.Icon = null;
+            foreach (var r in appRoots) r.Icon = null;
+            listIconsCleared = true;
+        }
+        IconLoader.ClearTransientCache();
+
+        // 强制回收并压缩托管堆（含大对象堆），再通知操作系统将闲置页移出工作集
+        GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        GC.WaitForPendingFinalizers();
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        try { Native.EmptyWorkingSet(Native.GetCurrentProcess()); } catch { }
     }
 
     /// <summary>DWM 隐身：窗口照常渲染，但不合成到屏幕上（含亚克力模糊）</summary>
@@ -850,6 +899,7 @@ public partial class StartWindow : Window
             listPeek = has;
             AnimateList();
         }
+        if (has && !appsLoaded) _ = EnsureAppsLoadedAsync();
         SearchHint.Visibility = has ? Visibility.Collapsed : Visibility.Visible;
         ListHeader.Text = has ? "最佳匹配" : "所有应用";
         LetterOverlay.Visibility = Visibility.Collapsed;
@@ -860,8 +910,13 @@ public partial class StartWindow : Window
 
     // ===================== 应用列表 =====================
 
+    /// <summary>按需加载应用列表：仅在列表展开、搜索或手动刷新时扫描，避免启动时浪费内存</summary>
+    public Task EnsureAppsLoadedAsync() => appsLoaded || appsLoading ? Task.CompletedTask : RefreshAppsAsync();
+
     public async Task RefreshAppsAsync()
     {
+        if (appsLoading) return;
+        appsLoading = true;
         LoadingText.Text = "正在加载应用…";
         LoadingText.Visibility = Visibility.Visible;
         try
@@ -869,18 +924,10 @@ public partial class StartWindow : Window
             var result = await AppCatalog.ScanAsync();
             appRoots = result.Roots;
             allApps = result.AllApps;
+            appsLoaded = true;
+            listIconsCleared = false;
             RefreshPinned();
-            foreach (var a in allApps)
-            {
-                var node = a;
-                IconLoader.Request(node.Target, 48, img => node.Icon = img);
-            }
-            // 文件夹使用系统（资源管理器）的文件夹图标，即 Win11 的黄色文件夹
-            foreach (var f in appRoots.Where(n => n.Kind == AppNodeKind.Folder))
-            {
-                var node = f;
-                IconLoader.Request(node.Target, 48, img => node.Icon = img);
-            }
+            // 不再一次性为全部几百个应用预加载图标，改为由列表可视项 Loaded / DataContextChanged 按需加载
             RebuildAppList();
         }
         catch (Exception ex)
@@ -889,9 +936,42 @@ public partial class StartWindow : Window
         }
         finally
         {
+            appsLoading = false;
             LoadingText.Visibility = allApps.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
             if (allApps.Count == 0) LoadingText.Text = "无法读取应用列表";
         }
+    }
+
+    void AppItem_Loaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is not ListBoxItem item) return;
+        item.DataContextChanged -= AppItem_DataContextChanged;
+        item.DataContextChanged += AppItem_DataContextChanged;
+        if (item.DataContext is AppNode node) EnsureNodeIcon(node);
+    }
+
+    void AppItem_DataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (e.NewValue is AppNode node) EnsureNodeIcon(node);
+    }
+
+    /// <summary>仅为当前已生成的列表可视项补加载图标（例如后台闲置清理后重新打开时）</summary>
+    void EnsureVisibleAppIcons()
+    {
+        listIconsCleared = false;
+        for (int i = 0; i < AppList.Items.Count; i++)
+        {
+            if (AppList.ItemContainerGenerator.ContainerFromIndex(i) is ListBoxItem item
+                && item.DataContext is AppNode node)
+                EnsureNodeIcon(node);
+        }
+    }
+
+    void EnsureNodeIcon(AppNode node)
+    {
+        if (ListHidden || node.Kind == AppNodeKind.Header || node.Icon != null || string.IsNullOrWhiteSpace(node.Target))
+            return;
+        IconLoader.Request(node.Target, 48, img => node.Icon = img, persistent: false);
     }
 
     /// <summary>浏览模式：字母标题 + 文件夹 + 应用；搜索模式：只列匹配的应用（支持拼音首字母）</summary>
@@ -2262,7 +2342,8 @@ public partial class StartWindow : Window
     void LoadIcon(Tile t)
     {
         if (t.Kind != TileKind.App || t.Icon != null) return;
-        IconLoader.Request(t.Target, t.Size == TileSize.Large ? 256 : 96, img => t.Icon = img);
+        // 大磁贴显示 96 DIP（取 128px 足够清晰），其余磁贴显示 26~32 DIP（取 64px 在 200% DPI 下也清晰）
+        IconLoader.Request(t.Target, t.Size == TileSize.Large ? 128 : 64, img => t.Icon = img, persistent: true);
     }
 
     // ===================== 右键菜单 =====================
@@ -2291,7 +2372,8 @@ public partial class StartWindow : Window
             {
                 t.LiveEnabled = !t.LiveEnabled;
                 if (!t.LiveEnabled && t.Kind == TileKind.Photos) t.LiveImage = null; // 释放图片
-                if (t.LiveEnabled) Live?.Update();                                   // 立即刷新内容
+                if (t.LiveEnabled) Live?.Start();                                    // 立即刷新并按需开启定时器
+                else Live?.Start();                                                  // 若已无其他动态磁贴则停止定时器
                 ConfigStore.Save(cfg);
             }, glyph: "\uE8B1"));
 
@@ -2608,6 +2690,11 @@ public partial class StartWindow : Window
         listPeek = false;
         ConfigStore.Save(cfg);
         AnimateList();
+        if (!ListHidden)
+        {
+            if (!appsLoaded) _ = EnsureAppsLoadedAsync();
+            else if (listIconsCleared) EnsureVisibleAppIcons();
+        }
         SearchBox.Focus();
     }
 

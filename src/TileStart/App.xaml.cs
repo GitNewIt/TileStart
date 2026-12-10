@@ -1,6 +1,7 @@
 using System.IO;
 using System.Windows;
 using System.Windows.Interop;
+using System.Windows.Media;
 using Drawing = System.Drawing;
 using WinForms = System.Windows.Forms;
 
@@ -24,6 +25,9 @@ public partial class App : Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        // 使用 WPF 纯软件渲染，避免常驻进程加载大型 Direct3D / 显卡驱动模块（可省约 90~110 MB 内存）
+        RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
+
         base.OnStartup(e);
 
         mutex = new Mutex(true, MutexName, out bool created);
@@ -67,7 +71,6 @@ public partial class App : Application
 
         var live = new LiveTileService(cfg, () => win.IsVisible);
         win.Live = live;
-        live.Start();
 
         // 系统切换浅色 / 深色、主题色时刷新外观
         Microsoft.Win32.SystemEvents.UserPreferenceChanged += (_, ev) =>
@@ -77,10 +80,10 @@ public partial class App : Application
         };
 
         CreateTray();
-        _ = win.RefreshAppsAsync();
 
         if (e.Args.Contains("--settings")) ShowSettings();
         else if (!e.Args.Contains("--background")) win.ShowStart();
+        else win.ScheduleIdleTrim();
     }
 
     /// <summary>全局鼠标按下时判断是否点在开始菜单窗口（及本进程菜单/弹窗）外部，若是则自动关闭。

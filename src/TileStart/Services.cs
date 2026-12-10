@@ -151,8 +151,14 @@ public static class Launcher
 /// <summary>在专用 STA 线程上通过 IShellItemImageFactory 取高清图标（支持 exe / lnk / 文件夹 / UWP 应用）</summary>
 public static class IconLoader
 {
-    static readonly BlockingCollection<(string path, int size, Action<ImageSource?> cb)> queue = new();
-    static readonly ConcurrentDictionary<string, ImageSource?> cache = new(StringComparer.OrdinalIgnoreCase);
+    readonly record struct Req(string Path, int Size, bool Persistent, int Gen, Action<ImageSource?> Callback);
+
+    static readonly BlockingCollection<Req> queue = new();
+    /// <summary>磁贴图标常驻缓存（数量少，保持秒开）</summary>
+    static readonly ConcurrentDictionary<string, ImageSource?> persistentCache = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>应用列表图标临时缓存（窗口隐藏闲置后可释放）</summary>
+    static readonly ConcurrentDictionary<string, ImageSource?> transientCache = new(StringComparer.OrdinalIgnoreCase);
+    static volatile int transientGen;
 
     static IconLoader()
     {
@@ -161,36 +167,55 @@ public static class IconLoader
         t.Start();
     }
 
-    public static void Request(string? path, int size, Action<ImageSource?> callback)
+    public static void Request(string? path, int size, Action<ImageSource?> callback, bool persistent = true)
     {
         if (string.IsNullOrWhiteSpace(path)) { callback(null); return; }
-        if (cache.TryGetValue(path + "|" + size, out var img)) { callback(img); return; }
-        queue.Add((path, size, callback));
+        string key = path + "|" + size;
+        var cache = persistent ? persistentCache : transientCache;
+        if (cache.TryGetValue(key, out var img)) { callback(img); return; }
+        queue.Add(new Req(path, size, persistent, persistent ? 0 : transientGen, callback));
+    }
+
+    /// <summary>释放应用列表的临时图标缓存，并使队列中未处理的旧列表图标请求失效</summary>
+    public static void ClearTransientCache()
+    {
+        Interlocked.Increment(ref transientGen);
+        transientCache.Clear();
     }
 
     static void Worker()
     {
-        foreach (var (path, size, cb) in queue.GetConsumingEnumerable())
+        foreach (var req in queue.GetConsumingEnumerable())
         {
-            string key = path + "|" + size;
+            if (!req.Persistent && req.Gen != transientGen) continue;
+            string key = req.Path + "|" + req.Size;
+            var cache = req.Persistent ? persistentCache : transientCache;
             if (!cache.TryGetValue(key, out var img))
             {
-                try { img = Load(path, size); } catch { img = null; }
-                cache[key] = img;
+                try { img = Load(req.Path, req.Size); } catch { img = null; }
+                // 若加载期间已被清空，则不再写回临时缓存
+                if (req.Persistent || req.Gen == transientGen)
+                    cache[key] = img;
             }
-            Application.Current?.Dispatcher.BeginInvoke(() => cb(img));
+            if (!req.Persistent && req.Gen != transientGen) continue;
+            Application.Current?.Dispatcher.BeginInvoke(() =>
+            {
+                if (req.Persistent || req.Gen == transientGen)
+                    req.Callback(img);
+            });
         }
     }
 
     static ImageSource? Load(string path, int size)
     {
         var iid = typeof(Native.IShellItemImageFactory).GUID;
-        if (Native.SHCreateItemFromParsingName(path, IntPtr.Zero, ref iid, out var factory) != 0 || factory == null)
+        if (Native.SHCreateItemFromParsingName(path, IntPtr.Zero, ref iid, out Native.IShellItemImageFactory factory) != 0 || factory == null)
             return null;
         try
         {
+            // 使用 SIIGBF_RESIZETOFIT 精确按请求尺寸返回，避免 SIIGBF_BIGGERSIZEOK 拉回 256x256 巨型位图
             int hr = factory.GetImage(new Native.SIZE { cx = size, cy = size },
-                Native.SIIGBF_BIGGERSIZEOK | Native.SIIGBF_ICONONLY, out IntPtr hbmp);
+                Native.SIIGBF_RESIZETOFIT | Native.SIIGBF_ICONONLY, out IntPtr hbmp);
             if (hr != 0 || hbmp == IntPtr.Zero) return null;
             try { return FromHBitmap(hbmp); }
             finally { Native.DeleteObject(hbmp); }
@@ -206,13 +231,14 @@ public static class IconLoader
         {
             int w = ds.dsBm.bmWidth, h = ds.dsBm.bmHeight, stride = ds.dsBm.bmWidthBytes;
             var buf = new byte[stride * h];
-            Marshal.Copy(ds.dsBm.bmBits, buf, 0, buf.Length);
-            if (ds.dsBmih.biHeight > 0) // bottom-up，需要翻转
+            if (ds.dsBmih.biHeight > 0) // bottom-up：直接按行倒序拷入目标数组，省去二次分配
             {
-                var flipped = new byte[buf.Length];
                 for (int y = 0; y < h; y++)
-                    Buffer.BlockCopy(buf, y * stride, flipped, (h - 1 - y) * stride, stride);
-                buf = flipped;
+                    Marshal.Copy(IntPtr.Add(ds.dsBm.bmBits, y * stride), buf, (h - 1 - y) * stride, stride);
+            }
+            else
+            {
+                Marshal.Copy(ds.dsBm.bmBits, buf, 0, buf.Length);
             }
             // Shell 返回的位图有时是预乘 alpha、有时是直通 alpha。直通 alpha 误按预乘处理时，
             // 半透明边缘像素会被提亮，图标周围出现一圈白边。预乘数据中颜色分量不可能大于 alpha，据此判断。
@@ -249,14 +275,36 @@ public sealed class LiveTileService
     {
         this.cfg = cfg;
         this.isVisible = isVisible;
-        timer.Tick += (_, _) => { if (isVisible()) Update(); };
+        timer.Tick += (_, _) =>
+        {
+            if (!isVisible() || !HasActiveLiveTiles()) { timer.Stop(); return; }
+            Update();
+        };
         SampleCpu();
     }
 
-    public void Start() { Update(); timer.Start(); }
+    bool HasActiveLiveTiles()
+    {
+        foreach (var g in cfg.Groups)
+            foreach (var t in g.Tiles)
+                if (t.Kind != TileKind.App && t.LiveEnabled) return true;
+        return false;
+    }
+
+    /// <summary>仅当存在启用的动态磁贴且窗口可见时才启动定时器，减少无谓唤醒</summary>
+    public void Start()
+    {
+        if (!HasActiveLiveTiles()) { timer.Stop(); return; }
+        Update();
+        if (isVisible()) timer.Start();
+    }
+
+    /// <summary>窗口隐藏时停止定时器，避免每秒唤醒 UI 线程</summary>
+    public void Stop() => timer.Stop();
 
     public void Update()
     {
+        if (!HasActiveLiveTiles()) return;
         tick++;
         var now = DateTime.Now;
         if (tick % 2 == 1) cpu = SampleCpu();

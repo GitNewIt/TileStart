@@ -137,25 +137,52 @@ public static class AppCatalog
         }
 
         // 2) shell:AppsFolder 中开始菜单目录里没有的（商店 / UWP 应用等）
+        // 使用原生 IShellItem + IEnumShellItems 枚举，避免 Shell.Application + dynamic 拉入 DLR / ieframe 并杜绝 COM 对象泄漏
         var known = new HashSet<string>(roots.Where(r => r.Kind == AppNodeKind.App).Select(r => r.Name)
             .Concat(folders.Values.SelectMany(f => f.Children).Select(c => c.Name)), StringComparer.OrdinalIgnoreCase);
         try
         {
-            var type = Type.GetTypeFromProgID("Shell.Application")!;
-            dynamic shell = Activator.CreateInstance(type)!;
-            dynamic items = shell.NameSpace("shell:AppsFolder").Items();
-            int count = items.Count;
-            for (int i = 0; i < count; i++)
+            var shellItemIid = typeof(Native.IShellItem).GUID;
+            if (Native.SHCreateItemFromParsingName("shell:AppsFolder", IntPtr.Zero, ref shellItemIid, out Native.IShellItem folderItem) == 0 && folderItem != null)
             {
-                dynamic item = items.Item(i);
-                string name = item.Name, path = item.Path;
-                if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(path) || IsJunk(name)) continue;
-                // 桌面程序的 Path 是文件路径（已由上面的目录覆盖），只补充 AUMID 形式的应用
-                if (path.Contains(":\\") || path.StartsWith("{")) continue;
-                if (!known.Add(name)) continue;
-                roots.Add(new AppNode { Kind = AppNodeKind.App, Name = name, Target = @"shell:AppsFolder\" + path });
+                try
+                {
+                    var bhid = Native.BHID_EnumItems;
+                    var enumIid = typeof(Native.IEnumShellItems).GUID;
+                    if (folderItem.BindToHandler(IntPtr.Zero, ref bhid, ref enumIid, out var enumObj) == 0 && enumObj is Native.IEnumShellItems enumerator)
+                    {
+                        try
+                        {
+                            while (enumerator.Next(1, out var child, out uint fetched) == 0 && fetched == 1 && child != null)
+                            {
+                                try
+                                {
+                                    if (child.GetDisplayName(Native.SIGDN_NORMALDISPLAY, out var name) != 0
+                                        || child.GetDisplayName(Native.SIGDN_PARENTRELATIVEPARSING, out var path) != 0)
+                                        continue;
+                                    if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(path) || IsJunk(name)) continue;
+                                    // 桌面程序的 Path 是文件路径（已由上面的目录覆盖），只补充 AUMID 形式的应用
+                                    if (path.Contains(":\\") || path.StartsWith("{")) continue;
+                                    if (!known.Add(name)) continue;
+                                    roots.Add(new AppNode { Kind = AppNodeKind.App, Name = name, Target = @"shell:AppsFolder\" + path });
+                                }
+                                finally
+                                {
+                                    Marshal.ReleaseComObject(child);
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            Marshal.ReleaseComObject(enumerator);
+                        }
+                    }
+                }
+                finally
+                {
+                    Marshal.ReleaseComObject(folderItem);
+                }
             }
-            Marshal.FinalReleaseComObject(shell);
         }
         catch (Exception ex) { App.Log(ex); }
 

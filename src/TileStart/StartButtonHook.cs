@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Windows.Automation;
+using Microsoft.Win32;
 
 namespace TileStart;
 
@@ -41,6 +42,7 @@ public sealed class StartButtonHook : IDisposable
     bool swallowUp;
     volatile bool disposed;
     Thread? locator;
+    readonly ManualResetEventSlim wake = new(false);
 
     public bool Enabled { get; set; } = true;
     /// <summary>参数：被点击的开始按钮矩形（物理像素），用来确定在哪块显示器弹出</summary>
@@ -60,11 +62,14 @@ public sealed class StartButtonHook : IDisposable
     {
         // 钩子放在专用线程，回调不受 UI 线程忙碌影响（见 LowLevelHook）；StartClicked / GlobalMouseDown 也在该线程触发
         hook = new LowLevelHook(WH_MOUSE_LL, OnMouse, "StartButtonHook");
+        SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
 
         locator = new Thread(LocateLoop) { IsBackground = true, Name = "StartButtonLocator" };
         locator.SetApartmentState(ApartmentState.MTA);
         locator.Start();
     }
+
+    void OnDisplaySettingsChanged(object? sender, EventArgs e) => wake.Set();
 
     /// <summary>返回 true 表示吞掉这次鼠标输入</summary>
     bool OnMouse(IntPtr wParam, IntPtr lParam)
@@ -109,7 +114,6 @@ public sealed class StartButtonHook : IDisposable
     void LocateLoop()
     {
         var cache = new Dictionary<IntPtr, AutomationElement>();
-        int round = 0;
         while (!disposed)
         {
             try
@@ -120,30 +124,55 @@ public sealed class StartButtonHook : IDisposable
                 {
                     alive.Add(tray);
                     if (!IsWindowVisible(tray)) continue;
-                    // 每 30 轮（约 30 秒）重新查找一次元素，平时只读取缓存元素的位置
-                    if (!cache.TryGetValue(tray, out var el) || round % 30 == 0)
+                    // 优先复用已缓存的 UIA 元素，仅在缺失或失效时才重新遍历任务栏树，减少跨进程 COM 代理开销
+                    if (!cache.TryGetValue(tray, out var el))
                     {
                         el = FindStartButton(tray)!;
-                        if (el == null) { cache.Remove(tray); continue; }
+                        if (el == null) continue;
                         cache[tray] = el;
                     }
-                    Rect32? r = null;
-                    try
+                    Rect32? r = TryReadBounds(el);
+                    if (r == null)
                     {
-                        var b = el.Current.BoundingRectangle;
-                        if (!b.IsEmpty && b.Width > 0) r = new Rect32((int)b.Left, (int)b.Top, (int)b.Right, (int)b.Bottom);
+                        cache.Remove(tray);
+                        el = FindStartButton(tray)!;
+                        if (el != null)
+                        {
+                            cache[tray] = el;
+                            r = TryReadBounds(el);
+                        }
                     }
-                    catch { cache.Remove(tray); }
                     if (r != null) found.Add(r.Value);
                 }
                 foreach (var dead in cache.Keys.Where(k => !alive.Contains(k)).ToList()) cache.Remove(dead);
-                buttons = found.ToArray();
+                if (!SameRects(buttons, found)) buttons = found.ToArray();
             }
             catch (Exception ex) { App.Log(ex); }
 
-            round++;
-            Thread.Sleep(1000);
+            // 常规 3 秒检查一次即可；分辨率变化或 Dispose 时通过 wake 立即唤醒
+            wake.Wait(3000);
+            wake.Reset();
         }
+    }
+
+    static Rect32? TryReadBounds(AutomationElement el)
+    {
+        try
+        {
+            var b = el.Current.BoundingRectangle;
+            if (!b.IsEmpty && b.Width > 0 && b.Height > 0)
+                return new Rect32((int)b.Left, (int)b.Top, (int)b.Right, (int)b.Bottom);
+        }
+        catch { }
+        return null;
+    }
+
+    static bool SameRects(Rect32[] oldArr, List<Rect32> next)
+    {
+        if (oldArr.Length != next.Count) return false;
+        for (int i = 0; i < oldArr.Length; i++)
+            if (!oldArr[i].Equals(next[i])) return false;
+        return true;
     }
 
     static IEnumerable<IntPtr> TaskbarWindows()
@@ -169,7 +198,10 @@ public sealed class StartButtonHook : IDisposable
     public void Dispose()
     {
         disposed = true;
+        SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+        wake.Set();
         hook?.Dispose();
         hook = null;
+        wake.Dispose();
     }
 }
