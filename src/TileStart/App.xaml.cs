@@ -25,6 +25,8 @@ public partial class App : Application
     StartButtonHook? startHook;
     AppConfig cfg = null!;
     SettingsWindow? settings;
+    readonly Updater updater = new();
+    System.Windows.Threading.DispatcherTimer? updateTimer;
     IntPtr hwnd;
 
     protected override void OnStartup(StartupEventArgs e)
@@ -89,6 +91,7 @@ public partial class App : Application
         };
 
         CreateTray();
+        StartUpdateTimer();
 
         if (!string.IsNullOrWhiteSpace(pinPath)) win.PinFromExternal(pinPath);
         else if (e.Args.Contains("--settings")) ShowSettings();
@@ -193,7 +196,7 @@ public partial class App : Application
             settings.Activate();
             return;
         }
-        settings = new SettingsWindow(cfg, ApplySettings, () => hotkeyOk, on =>
+        settings = new SettingsWindow(cfg, updater, InstallUpdate, ApplySettings, () => hotkeyOk, on =>
         {
             if (win == null) return;
             win.KeepOpen = on;
@@ -210,6 +213,50 @@ public partial class App : Application
         settings.Show();
         settings.Activate();
     }
+
+    void ShowAbout()
+    {
+        ShowSettings();
+        settings?.ScrollToAbout();
+    }
+
+    /// <summary>启动一分钟后检查一次更新，之后每天一次；便携版不自动检查</summary>
+    void StartUpdateTimer()
+    {
+        if (!AppInfo.IsInstalled) return;
+        updateTimer = new() { Interval = TimeSpan.FromMinutes(1) };
+        updateTimer.Tick += async (_, _) =>
+        {
+            if (updateTimer.Interval < TimeSpan.FromDays(1))
+            {
+                updateTimer.Interval = TimeSpan.FromDays(1);
+                if (!updater.IsBusy) Updater.CleanUp();
+            }
+            if (!cfg.AutoCheckUpdate || updater.IsBusy) return;
+            await updater.CheckAsync(silent: true);
+            if (updater.State == UpdateState.Available) NotifyUpdate();
+        };
+        updateTimer.Start();
+    }
+
+    /// <summary>托盘通知有新版本，同一版本只提醒一次</summary>
+    void NotifyUpdate()
+    {
+        string version = updater.Latest!.Version.ToString();
+        if (tray is not { Visible: true } || cfg.NotifiedUpdate == version) return;
+        cfg.NotifiedUpdate = version;
+        ConfigStore.Save(cfg);
+        tray.ShowBalloonTip(10000, $"TileStart {version} 可以更新了", "点击查看，确认后再安装", WinForms.ToolTipIcon.Info);
+    }
+
+    void InstallUpdate() => _ = updater.InstallAsync(
+        beforeInstall: () =>
+        {
+            // 安装程序会直接结束本进程，先保存配置并移除托盘图标，避免残留
+            ConfigStore.Save(cfg);
+            if (tray != null) tray.Visible = false;
+        },
+        notInstalled: () => { if (tray != null) tray.Visible = cfg.ShowTrayIcon; });
 
     string? registeredHotkey;
     bool hotkeyOk;
@@ -268,6 +315,7 @@ public partial class App : Application
         {
             if (ev.Button == WinForms.MouseButtons.Left) win?.ShowStart();
         };
+        tray.BalloonTipClicked += (_, _) => ShowAbout();
         // 右键：与开始屏幕同款的 WPF 菜单（Win11 圆角 + 图标，跟随主题）
         tray.MouseUp += (_, ev) =>
         {
@@ -290,6 +338,8 @@ public partial class App : Application
             Directory.CreateDirectory(ConfigStore.Dir);
             Launcher.Launch(ConfigStore.Dir);
         }, glyph: "\uE838"));
+        menu.Items.Add(StartWindow.MI(updater.Latest is { } u ? $"更新到 {u.Version}…" : "关于与更新…", ShowAbout,
+            glyph: updater.Latest != null ? "\uE896" : "\uE946"));
         menu.Items.Add(new System.Windows.Controls.Separator());
         menu.Items.Add(StartWindow.MI("退出", Shutdown, glyph: "\uE7E8"));
         win?.ThemeMenu(menu);

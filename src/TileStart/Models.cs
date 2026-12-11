@@ -234,6 +234,10 @@ public class AppConfig
     public bool TakeOverStartButton { get; set; } = true;
     /// <summary>在任务栏通知区域显示托盘图标</summary>
     public bool ShowTrayIcon { get; set; } = true;
+    /// <summary>后台自动检查新版本（仅安装版），默认关闭</summary>
+    public bool AutoCheckUpdate { get; set; }
+    /// <summary>已弹过通知的新版本号，同一版本只提醒一次</summary>
+    public string? NotifiedUpdate { get; set; }
     /// <summary>Win 键 / 热键 / 托盘打开时使用的显示器：Mouse（鼠标所在） / Primary（主显示器）</summary>
     public string WinKeyMonitor { get; set; } = "Mouse";
     /// <summary>全局快捷键，如 "Ctrl+Alt+Z"；空字符串 = 不使用</summary>

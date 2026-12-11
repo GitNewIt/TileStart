@@ -69,8 +69,19 @@ Root: HKCU; Subkey: "Software\Classes\Directory\shell\TileStartPin"; Flags: dont
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+; 程序内一键更新（/UPDATE=1）：静默安装完成后以原用户身份重新启动
+Filename: "{app}\{#AppExe}"; Parameters: "--background"; Flags: nowait runasoriginaluser skipifnotsilent; Check: IsAppUpdate
 
 [Code]
+var
+  RestoreNeeded: Boolean;
+
+{ 由 TileStart 的"安装更新"启动（见 Updater.cs） }
+function IsAppUpdate(): Boolean;
+begin
+  Result := ExpandConstant('{param:UPDATE|0}') = '1';
+end;
+
 procedure KillTileStart();
 var
   ResultCode: Integer;
@@ -83,7 +94,24 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   KillTileStart();
+  RestoreNeeded := IsAppUpdate();
   Result := '';
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    RestoreNeeded := False;
+end;
+
+{ 更新中途取消或失败：旧版本已被结束，重新启动它 }
+procedure DeinitializeSetup();
+var
+  ResultCode: Integer;
+begin
+  if RestoreNeeded and FileExists(ExpandConstant('{app}\{#AppExe}')) then
+    ExecAsOriginalUser(ExpandConstant('{app}\{#AppExe}'), '--background', '', SW_SHOWNORMAL,
+                       ewNoWait, ResultCode);
 end;
 
 function InitializeUninstall(): Boolean;

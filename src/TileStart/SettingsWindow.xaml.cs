@@ -13,17 +13,22 @@ public partial class SettingsWindow : Window
         ["#F3F3F3", "#E6ECF5", "#1E1E1E", "#000000", "#2B2B2B", "#1B2A41", "#10304A", "#0F3D3E", "#1E3A1E", "#2D1B3D", "#3D1B2B", "#3B2416", "#404040"];
 
     readonly AppConfig cfg;
+    readonly Updater updater;
+    readonly Action installUpdate;
     readonly Action applied;
     readonly Action<bool> preview;
     readonly Func<bool> hotkeyOk;
     readonly DispatcherTimer saveTimer = new() { Interval = TimeSpan.FromMilliseconds(600) };
     bool loading = true;
 
+    /// <param name="installUpdate">下载并安装 updater 找到的新版本</param>
     /// <param name="applied">设置变化后调用：应用到钩子 / 窗口</param>
     /// <param name="preview">true 时显示开始屏幕并保持打开，用于实时预览</param>
-    public SettingsWindow(AppConfig cfg, Action applied, Func<bool> hotkeyOk, Action<bool> preview)
+    public SettingsWindow(AppConfig cfg, Updater updater, Action installUpdate, Action applied, Func<bool> hotkeyOk, Action<bool> preview)
     {
         this.cfg = cfg;
+        this.updater = updater;
+        this.installUpdate = installUpdate;
         this.applied = applied;
         this.preview = preview;
         this.hotkeyOk = hotkeyOk;
@@ -37,6 +42,7 @@ public partial class SettingsWindow : Window
         BuildSwatches();
         LoadValues();
         loading = false;
+        InitAbout();
         // 这两项也能在开始屏幕空白处右键修改，回到本窗口时同步显示
         Activated += (_, _) =>
         {
@@ -46,6 +52,7 @@ public partial class SettingsWindow : Window
         };
         Closed += (_, _) =>
         {
+            updater.PropertyChanged -= Updater_Changed;
             preview(false);
             saveTimer.Stop();
             ConfigStore.Save(cfg);
@@ -75,6 +82,7 @@ public partial class SettingsWindow : Window
         ChkAutoStart.IsChecked = SafeAutoStart();
         ChkContextMenu.IsChecked = SafeContextMenu();
         ChkTrayIcon.IsChecked = cfg.ShowTrayIcon;
+        ChkAutoUpdate.IsChecked = cfg.AutoCheckUpdate;
         ChkWinKey.IsChecked = cfg.TakeOverWinKey;
         ChkStartButton.IsChecked = cfg.TakeOverStartButton;
         SelectByTag(CmbAlign, cfg.Alignment);
@@ -149,6 +157,7 @@ public partial class SettingsWindow : Window
         }
 
         cfg.ShowTrayIcon = ChkTrayIcon.IsChecked == true;
+        cfg.AutoCheckUpdate = ChkAutoUpdate.IsChecked == true;
         cfg.TakeOverWinKey = ChkWinKey.IsChecked == true;
         cfg.TakeOverStartButton = ChkStartButton.IsChecked == true;
         cfg.Alignment = TagOf(CmbAlign);
@@ -316,6 +325,85 @@ public partial class SettingsWindow : Window
 
     void UpdateImageText() =>
         TxtImage.Text = string.IsNullOrEmpty(cfg.BackgroundImage) ? "未设置" : cfg.BackgroundImage;
+
+    // ---------------- 关于与更新 ----------------
+
+    void InitAbout()
+    {
+        // Image 直接引用 ico 会取到小尺寸的一帧，这里取最大的
+        ImgLogo.Source = System.Windows.Media.Imaging.BitmapDecoder.Create(new Uri("pack://application:,,,/app.ico"),
+            System.Windows.Media.Imaging.BitmapCreateOptions.None, System.Windows.Media.Imaging.BitmapCacheOption.OnLoad)
+            .Frames.MaxBy(f => f.PixelWidth);
+        TxtVersion.Text = $"版本 {AppInfo.Version}（{(AppInfo.IsInstalled ? "安装版" : "便携版")}）";
+        LnkRepo.NavigateUri = new Uri(AppInfo.RepoUrl);
+        LnkRepo.Inlines.Add(AppInfo.RepoUrl);
+        AutoUpdateCard.Visibility = AppInfo.IsInstalled ? Visibility.Visible : Visibility.Collapsed;
+        updater.PropertyChanged += Updater_Changed;
+        UpdateUpdateCard();
+    }
+
+    /// <summary>滚动到最底部的「关于」</summary>
+    public void ScrollToAbout() => Dispatcher.BeginInvoke(DispatcherPriority.Loaded, Scroller.ScrollToEnd);
+
+    void Updater_Changed(object? sender, System.ComponentModel.PropertyChangedEventArgs e) => UpdateUpdateCard();
+
+    void UpdateUpdateCard()
+    {
+        var latest = updater.Latest;
+        TxtUpdateTitle.Text = updater.State switch
+        {
+            UpdateState.Checking => "正在检查更新…",
+            UpdateState.UpToDate => "已是最新版本",
+            UpdateState.Available => $"发现新版本 {latest!.Version}",
+            UpdateState.Downloading => $"正在下载 {latest!.Version}… {updater.Progress:0}%",
+            UpdateState.Installing => $"正在安装 {latest!.Version}…",
+            UpdateState.Failed => "检查更新失败",
+            _ => "检查更新",
+        };
+        TxtUpdateDesc.Text = updater.Error ?? updater.State switch
+        {
+            UpdateState.Available when updater.CanInstall => $"安装包 {latest!.Size / 1048576.0:0.#} MB，更新后自动重新启动，磁贴和设置会保留",
+            UpdateState.Available when AppInfo.IsInstalled => "此版本没有可直接安装的安装包，请前往 GitHub 下载",
+            UpdateState.Available => "便携版请下载新的压缩包，解压后覆盖原文件",
+            UpdateState.Downloading => "可以关闭本窗口，下载会在后台继续",
+            UpdateState.Installing => "TileStart 将关闭，安装完成后自动重新启动",
+            _ => "从 GitHub Releases 获取最新版本",
+        };
+        PrgUpdate.Value = updater.Progress;
+        PrgUpdate.Visibility = updater.State == UpdateState.Downloading ? Visibility.Visible : Visibility.Collapsed;
+        BtnNotes.Visibility = updater.State == UpdateState.Available ? Visibility.Visible : Visibility.Collapsed;
+        BtnUpdate.Content = updater.State switch
+        {
+            UpdateState.Available => updater.CanInstall ? "安装更新" : "前往下载",
+            UpdateState.Downloading => "取消",
+            _ => "检查更新",
+        };
+        BtnUpdate.IsEnabled = updater.State is not (UpdateState.Checking or UpdateState.Installing);
+        if (updater.State == UpdateState.Available) BtnUpdate.SetResourceReference(StyleProperty, "AccentButtonStyle");
+        else BtnUpdate.ClearValue(StyleProperty);
+    }
+
+    void Update_Click(object sender, RoutedEventArgs e)
+    {
+        switch (updater.State)
+        {
+            case UpdateState.Available when updater.CanInstall: installUpdate(); break;
+            case UpdateState.Available: Launcher.Launch(updater.Latest!.PageUrl); break;
+            case UpdateState.Downloading: updater.CancelDownload(); break;
+            default: _ = updater.CheckAsync(); break;
+        }
+    }
+
+    void Notes_Click(object sender, RoutedEventArgs e)
+    {
+        if (updater.Latest is { } u) Launcher.Launch(u.PageUrl);
+    }
+
+    void Link_Navigate(object sender, System.Windows.Navigation.RequestNavigateEventArgs e)
+    {
+        Launcher.Launch(e.Uri.AbsoluteUri);
+        e.Handled = true;
+    }
 
     // ---------------- 底部按钮 ----------------
 
