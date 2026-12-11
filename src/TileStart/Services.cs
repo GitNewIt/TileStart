@@ -183,6 +183,9 @@ public static class IconLoader
         transientCache.Clear();
     }
 
+    /// <summary>释放磁贴图标缓存（切换布局后图标尺寸不同，旧尺寸不再需要）</summary>
+    public static void ClearPersistentCache() => persistentCache.Clear();
+
     static void Worker()
     {
         foreach (var req in queue.GetConsumingEnumerable())
@@ -213,14 +216,53 @@ public static class IconLoader
             return null;
         try
         {
-            // 使用 SIIGBF_RESIZETOFIT 精确按请求尺寸返回，避免 SIIGBF_BIGGERSIZEOK 拉回 256x256 巨型位图
-            int hr = factory.GetImage(new Native.SIZE { cx = size, cy = size },
-                Native.SIIGBF_RESIZETOFIT | Native.SIIGBF_ICONONLY, out IntPtr hbmp);
-            if (hr != 0 || hbmp == IntPtr.Zero) return null;
-            try { return FromHBitmap(hbmp); }
-            finally { Native.DeleteObject(hbmp); }
+            var img = GetImage(factory, size);
+            // 没有高清图标的程序，系统会返回大画布中央一个小图标再加一圈边框；改取小尺寸，由界面放大
+            if (size > 64 && img is BitmapSource bmp && IsSmallIconOnCanvas(bmp)) img = GetImage(factory, 64) ?? img;
+            return img;
         }
         finally { Marshal.ReleaseComObject(factory); }
+    }
+
+    /// <summary>识别系统生成的"边框 + 中央小图标"：最外侧有一圈连续的半透明细框，框内紧接着一圈全透明</summary>
+    static bool IsSmallIconOnCanvas(BitmapSource bmp)
+    {
+        int w = bmp.PixelWidth, stride = w * 4;
+        if (bmp.Format.BitsPerPixel != 32 || bmp.PixelHeight != w) return false;
+        var buf = new byte[stride * w];
+        bmp.CopyPixels(buf, stride, 0);
+
+        // 距边缘 d 像素的一圈上，透明度的最小 / 最大值
+        (byte Min, byte Max) Ring(int d)
+        {
+            byte min = 255, max = 0;
+            void Check(int x, int y)
+            {
+                byte a = buf[y * stride + x * 4 + 3];
+                if (a < min) min = a;
+                if (a > max) max = a;
+            }
+            int e = w - 1 - d;
+            for (int k = d; k <= e; k++) { Check(k, d); Check(k, e); Check(d, k); Check(e, k); }
+            return (min, max);
+        }
+
+        bool frame = false;
+        for (int d = 0; d <= w / 32 && !frame; d++) frame = Ring(d) is { Min: > 0, Max: < 160 };
+        if (!frame) return false;
+        for (int d = w / 24; d <= w / 9; d++)
+            if (Ring(d).Max > 8) return false;
+        return true;
+    }
+
+    static ImageSource? GetImage(Native.IShellItemImageFactory factory, int size)
+    {
+        // 使用 SIIGBF_RESIZETOFIT 精确按请求尺寸返回，避免 SIIGBF_BIGGERSIZEOK 拉回 256x256 巨型位图
+        int hr = factory.GetImage(new Native.SIZE { cx = size, cy = size },
+            Native.SIIGBF_RESIZETOFIT | Native.SIIGBF_ICONONLY, out IntPtr hbmp);
+        if (hr != 0 || hbmp == IntPtr.Zero) return null;
+        try { return FromHBitmap(hbmp); }
+        finally { Native.DeleteObject(hbmp); }
     }
 
     static BitmapSource? FromHBitmap(IntPtr hbmp)

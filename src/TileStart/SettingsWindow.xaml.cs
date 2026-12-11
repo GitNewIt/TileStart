@@ -37,6 +37,13 @@ public partial class SettingsWindow : Window
         BuildSwatches();
         LoadValues();
         loading = false;
+        // 这两项也能在开始屏幕空白处右键修改，回到本窗口时同步显示
+        Activated += (_, _) =>
+        {
+            loading = true;
+            LoadTileContentValues();
+            loading = false;
+        };
         Closed += (_, _) =>
         {
             preview(false);
@@ -75,6 +82,8 @@ public partial class SettingsWindow : Window
         SelectByTag(CmbStyle, cfg.Style);
         SelectByTag(CmbTheme, cfg.Theme);
         SelectByTag(CmbTileStyle, cfg.TileStyle);
+        LoadTileContentValues();
+        SldTileCell.Value = TileLayout.Normalize(cfg.TileCell);
         SldMargin.Value = cfg.Margin;
         TxtBgColor.Text = cfg.BackgroundColor ?? "";
         SldOpacity.Value = Math.Round(cfg.BackgroundOpacity * 100);
@@ -90,6 +99,12 @@ public partial class SettingsWindow : Window
         UpdateImageText();
         UpdateBgPreview();
         UpdateTileSwatchSelection();
+    }
+
+    void LoadTileContentValues()
+    {
+        SelectByTag(CmbTileLayout, cfg.TileContentLayout);
+        ChkTileTitles.IsChecked = cfg.ShowTileTitles;
     }
 
     static bool SafeAutoStart()
@@ -141,6 +156,10 @@ public partial class SettingsWindow : Window
         cfg.Style = TagOf(CmbStyle);
         cfg.Theme = TagOf(CmbTheme);
         cfg.TileStyle = TagOf(CmbTileStyle);
+        // 只在改动这两项时写入，避免用过期的控件值覆盖右键菜单里的修改
+        if (sender == CmbTileLayout) cfg.TileContentLayout = TagOf(CmbTileLayout);
+        if (sender == ChkTileTitles) cfg.ShowTileTitles = ChkTileTitles.IsChecked == true;
+        cfg.TileCell = SldTileCell.Value;
         cfg.Margin = SldMargin.Value;
         if (string.IsNullOrWhiteSpace(TxtBgColor.Text)) cfg.BackgroundColor = null; // 自动
         else if (ThemeHelper.ParseColor(TxtBgColor.Text) != null) cfg.BackgroundColor = TxtBgColor.Text.Trim();

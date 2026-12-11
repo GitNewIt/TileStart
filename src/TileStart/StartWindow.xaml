@@ -12,21 +12,23 @@
     <Window.Resources>
         <!-- ========== 各类磁贴内容 ========== -->
         <!-- 磁贴图标（图标未加载时显示占位符号） -->
+        <CubicEase x:Key="HoverEase" EasingMode="EaseOut"/>
+
+        <!-- 没有图标时才显示的占位字形 -->
+        <Style x:Key="FallbackGlyph" TargetType="TextBlock">
+            <Setter Property="Visibility" Value="Collapsed"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding Icon}" Value="{x:Null}">
+                    <Setter Property="Visibility" Value="Visible"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
         <DataTemplate x:Key="TileIconTpl" DataType="{x:Type local:Tile}">
             <Grid Width="{Binding IconSize}" Height="{Binding IconSize}">
                 <TextBlock Text="{Binding Glyph}" FontFamily="{StaticResource IconFont}" FontSize="24"
-                           HorizontalAlignment="Center" VerticalAlignment="Center">
-                    <TextBlock.Style>
-                        <Style TargetType="TextBlock">
-                            <Setter Property="Visibility" Value="Collapsed"/>
-                            <Style.Triggers>
-                                <DataTrigger Binding="{Binding Icon}" Value="{x:Null}">
-                                    <Setter Property="Visibility" Value="Visible"/>
-                                </DataTrigger>
-                            </Style.Triggers>
-                        </Style>
-                    </TextBlock.Style>
-                </TextBlock>
+                           HorizontalAlignment="Center" VerticalAlignment="Center"
+                           Style="{StaticResource FallbackGlyph}"/>
                 <Image Source="{Binding Icon}" RenderOptions.BitmapScalingMode="HighQuality"/>
             </Grid>
         </DataTemplate>
@@ -42,16 +44,94 @@
                                LineHeight="15" LineStackingStrategy="BlockLineHeight" MaxHeight="30"
                                TextWrapping="Wrap" TextTrimming="CharacterEllipsis"/>
                 </Grid>
-                <!-- Win11 布局：图标和标题作为一组上下居中；标题固定占两行高度，同一排图标才能对齐 -->
+                <!-- Win11 布局：图标和标题作为一组上下居中；标题固定占两行高度，同一排图标才能对齐；底部负边距让整组略微下移，避免单行标题下方太空 -->
                 <StackPanel Visibility="{DynamicResource TileCenteredLayout}"
                             HorizontalAlignment="Center" VerticalAlignment="Center" Margin="4,0">
                     <ContentControl Content="{Binding}" ContentTemplate="{StaticResource TileIconTpl}"
                                     HorizontalAlignment="Center" Focusable="False"/>
                     <TextBlock Text="{Binding Title}" Visibility="{Binding TitleVisibility}"
-                               Margin="0,6,0,0" FontSize="12"
+                               Margin="0,6,0,-8" FontSize="12"
                                LineHeight="15" LineStackingStrategy="BlockLineHeight" Height="30"
                                TextAlignment="Center" TextWrapping="Wrap" TextTrimming="CharacterEllipsis"/>
                 </StackPanel>
+                <!-- 铺满布局：图标等比放大到撑满磁贴（四周略留白），标题平时隐藏，悬停时淡入叠在底部；渐变底保证标题在任何图标上都看得清 -->
+                <Grid Visibility="{DynamicResource TileFillLayout}">
+                    <!-- 悬停时图标平滑放大（类似 macOS 程序坞）；放大后仍在留白范围内，不会被磁贴裁切 -->
+                    <Grid RenderTransformOrigin="0.5,0.5">
+                        <Grid.RenderTransform>
+                            <ScaleTransform/>
+                        </Grid.RenderTransform>
+                        <Grid.Style>
+                            <Style TargetType="Grid">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType=Border}}" Value="True">
+                                        <DataTrigger.EnterActions>
+                                            <BeginStoryboard>
+                                                <Storyboard>
+                                                    <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)"
+                                                                     To="1.1" Duration="0:0:0.18" EasingFunction="{StaticResource HoverEase}"/>
+                                                    <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)"
+                                                                     To="1.1" Duration="0:0:0.18" EasingFunction="{StaticResource HoverEase}"/>
+                                                </Storyboard>
+                                            </BeginStoryboard>
+                                        </DataTrigger.EnterActions>
+                                        <DataTrigger.ExitActions>
+                                            <BeginStoryboard>
+                                                <Storyboard>
+                                                    <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)"
+                                                                     To="1" Duration="0:0:0.25" EasingFunction="{StaticResource HoverEase}"/>
+                                                    <DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)"
+                                                                     To="1" Duration="0:0:0.25" EasingFunction="{StaticResource HoverEase}"/>
+                                                </Storyboard>
+                                            </BeginStoryboard>
+                                        </DataTrigger.ExitActions>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Grid.Style>
+                        <Viewbox Margin="12">
+                            <TextBlock Text="{Binding Glyph}" FontFamily="{StaticResource IconFont}" FontSize="24"
+                                       Style="{StaticResource FallbackGlyph}"/>
+                        </Viewbox>
+                        <Image Source="{Binding Icon}" Stretch="Uniform" Margin="{Binding FillPadding}" RenderOptions.BitmapScalingMode="HighQuality"/>
+                    </Grid>
+                    <Border VerticalAlignment="Bottom" Padding="6,14,6,5" CornerRadius="{DynamicResource TileTitleCorner}"
+                            Visibility="{Binding TitleVisibility}">
+                        <Border.Style>
+                            <Style TargetType="Border">
+                                <Setter Property="Opacity" Value="0"/>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType=Border}}" Value="True">
+                                        <DataTrigger.EnterActions>
+                                            <BeginStoryboard>
+                                                <Storyboard>
+                                                    <DoubleAnimation Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.15"/>
+                                                </Storyboard>
+                                            </BeginStoryboard>
+                                        </DataTrigger.EnterActions>
+                                        <DataTrigger.ExitActions>
+                                            <BeginStoryboard>
+                                                <Storyboard>
+                                                    <DoubleAnimation Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.2"/>
+                                                </Storyboard>
+                                            </BeginStoryboard>
+                                        </DataTrigger.ExitActions>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Border.Style>
+                        <Border.Background>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                <GradientStop Color="#00000000" Offset="0"/>
+                                <GradientStop Color="#99000000" Offset="0.45"/>
+                                <GradientStop Color="#B3000000" Offset="1"/>
+                            </LinearGradientBrush>
+                        </Border.Background>
+                        <TextBlock Text="{Binding Title}" Foreground="White" FontSize="12"
+                                   LineHeight="15" LineStackingStrategy="BlockLineHeight" MaxHeight="30"
+                                   TextAlignment="Center" TextWrapping="Wrap" TextTrimming="CharacterEllipsis"/>
+                    </Border>
+                </Grid>
             </Grid>
         </DataTemplate>
 
@@ -88,7 +168,8 @@
                 <Viewbox Margin="6" Visibility="{Binding CompactVisibility}">
                     <TextBlock Text="{Binding Live1}" FontSize="20"/>
                 </Viewbox>
-                <StackPanel Margin="10,8" VerticalAlignment="Center" Visibility="{Binding DetailVisibility}">
+                <StackPanel Margin="10,8" VerticalAlignment="Center" Visibility="{Binding DetailVisibility}"
+                            LayoutTransform="{DynamicResource TileContentScale}">
                     <DockPanel>
                         <TextBlock Text="{Binding Live1}" DockPanel.Dock="Right" FontSize="12"/>
                         <TextBlock Text="CPU" FontSize="12" Opacity="0.85"/>
@@ -205,7 +286,7 @@
                                  KeyDown="GroupName_KeyDown" LostFocus="GroupName_LostFocus"/>
                     </DockPanel>
                     <ItemsControl ItemsSource="{Binding Tiles}" ItemTemplate="{StaticResource TileItemTpl}"
-                                  MinHeight="100" MinWidth="204" Focusable="False">
+                                  MinHeight="{DynamicResource GroupMinHeight}" MinWidth="{DynamicResource GroupMinWidth}" Focusable="False">
                         <ItemsControl.ItemsPanel>
                             <ItemsPanelTemplate>
                                 <local:TilePanel Columns="{Binding EffectiveCells}"/>

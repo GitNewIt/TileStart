@@ -30,9 +30,12 @@
         <SolidColorBrush x:Key="TileDropStroke" Color="#33FFFFFF"/>
         <Visibility x:Key="TileClassicLayout">Collapsed</Visibility>
         <Visibility x:Key="TileCenteredLayout">Visible</Visibility>
+        <Visibility x:Key="TileFillLayout">Collapsed</Visibility>
         <CornerRadius x:Key="WindowCorner">0</CornerRadius>
         <CornerRadius x:Key="ItemCorner">0</CornerRadius>
         <CornerRadius x:Key="TileCorner">0</CornerRadius>
+        <CornerRadius x:Key="TileTitleCorner">0</CornerRadius>
+        <ScaleTransform x:Key="TileContentScale"/>
         <CornerRadius x:Key="FieldCorner">4</CornerRadius>
 
         <!-- 右键菜单默认值（深色 Win11），菜单打开时从开始屏幕窗口复制当前主题值 -->

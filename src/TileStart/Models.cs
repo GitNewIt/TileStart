@@ -30,11 +30,20 @@ public abstract class ObservableObject : INotifyPropertyChanged
 
 public static class TileLayout
 {
-    public const double Cell = 48;
+    public const double DefaultCell = 48, MinCell = 30, MaxCell = 60;
+    static double cell = DefaultCell;
+    /// <summary>小磁贴边长（基准尺寸）；其他磁贴、图标、分组宽度都由它推算</summary>
+    public static double Cell { get => cell; set => cell = Normalize(value); }
+    /// <summary>限制在可调范围内并取偶数（NaN 等无效值取默认）</summary>
+    public static double Normalize(double v) => double.IsFinite(v) ? 2 * Math.Round(Math.Clamp(v, MinCell, MaxCell) / 2) : DefaultCell;
+    /// <summary>相对默认尺寸的缩放比例</summary>
+    public static double Scale => cell / DefaultCell;
     public const double Gap = 4;
-    public const double Pitch = Cell + Gap;
+    public static double Pitch => cell + Gap;
     /// <summary>分组宽度（小格数）：3 个中磁贴 = 6，4 个中磁贴 = 8</summary>
     public static int GroupCells { get; set; } = 6;
+    /// <summary>全局是否显示磁贴标题（总开关，单个磁贴仍可单独隐藏）</summary>
+    public static bool ShowTitles { get; set; } = true;
     /// <summary>一个分组栏的宽度（分组宽度 + 右侧 24 间隔）</summary>
     public static double GroupColumnWidth => GroupCells * Pitch - Gap + 24;
 }
@@ -61,7 +70,7 @@ public class Tile : ObservableObject
         {
             if (!Set(ref size, value)) return;
             foreach (var n in new[] { nameof(ColSpan), nameof(RowSpan), nameof(PixelWidth), nameof(PixelHeight),
-                         nameof(IconSize), nameof(TitleVisibility), nameof(DetailVisibility), nameof(CompactVisibility) })
+                         nameof(IconSize), nameof(FillPadding), nameof(TitleVisibility), nameof(DetailVisibility), nameof(CompactVisibility) })
                 Raise(n);
         }
     }
@@ -122,13 +131,18 @@ public class Tile : ObservableObject
     [JsonIgnore] public int RowSpan => Size switch { TileSize.Small => 1, TileSize.Large => 4, _ => 2 };
     [JsonIgnore] public double PixelWidth => ColSpan * TileLayout.Pitch - TileLayout.Gap;
     [JsonIgnore] public double PixelHeight => RowSpan * TileLayout.Pitch - TileLayout.Gap;
-    /// <summary>图标尺寸：中 / 宽 32（与 Win11 开始菜单「已固定」的图标一致），小 26，大 96</summary>
-    [JsonIgnore] public double IconSize => Size switch { TileSize.Small => 26, TileSize.Large => 96, _ => 32 };
+    /// <summary>图标尺寸：默认中 / 宽 32（与 Win11 开始菜单「已固定」的图标一致），小 26，大 96，随基准尺寸缩放</summary>
+    [JsonIgnore] public double IconSize => Math.Round(TileLayout.Scale * Size switch { TileSize.Small => 26, TileSize.Large => 96, _ => 32 });
+    /// <summary>铺满布局下图标四周的留白</summary>
+    [JsonIgnore] public Thickness FillPadding => new(Math.Round(TileLayout.Scale * Size switch { TileSize.Small => 4, TileSize.Large => 16, _ => 8 }));
     [JsonIgnore] public Brush Background => ThemeHelper.TileBackground(Color);
     [JsonIgnore] public Brush Foreground => ThemeHelper.TileForeground(Color);
-    [JsonIgnore] public Visibility TitleVisibility => ShowTitle && Size != TileSize.Small ? Visibility.Visible : Visibility.Collapsed;
+    [JsonIgnore] public Visibility TitleVisibility => TileLayout.ShowTitles && ShowTitle && Size != TileSize.Small ? Visibility.Visible : Visibility.Collapsed;
     [JsonIgnore] public Visibility DetailVisibility => Size != TileSize.Small ? Visibility.Visible : Visibility.Collapsed;
     [JsonIgnore] public Visibility CompactVisibility => Size == TileSize.Small ? Visibility.Visible : Visibility.Collapsed;
+
+    /// <summary>最近一次请求图标时的像素尺寸（0 = 尚未请求）</summary>
+    [JsonIgnore] public int IconPixels { get; set; }
 
     ImageSource? icon, liveImage;
     string? live1, live2, live3;
@@ -147,6 +161,18 @@ public class Tile : ObservableObject
         Raise(nameof(Background));
         Raise(nameof(Foreground));
     }
+
+    /// <summary>基准尺寸改变后刷新</summary>
+    public void RefreshSize()
+    {
+        Raise(nameof(PixelWidth));
+        Raise(nameof(PixelHeight));
+        Raise(nameof(IconSize));
+        Raise(nameof(FillPadding));
+    }
+
+    /// <summary>全局标题开关改变后刷新</summary>
+    public void RefreshTitle() => Raise(nameof(TitleVisibility));
 
     public static Tile CreateApp(string title, string target, TileSize size = TileSize.Medium) =>
         new() { Kind = TileKind.App, Title = title, Target = target, Size = size };
@@ -246,6 +272,12 @@ public class AppConfig
     public string BackgroundImageFit { get; set; } = "Fill";
     /// <summary>Transparent（Win11 透明，悬停显示背景） / Translucent（玻璃卡片） / Solid（Win10 纯色）</summary>
     public string TileStyle { get; set; } = "Transparent";
+    /// <summary>小磁贴边长（基准尺寸，30~60 的偶数）；其他磁贴、图标和分组宽度按比例变化</summary>
+    public double TileCell { get; set; } = TileLayout.DefaultCell;
+    /// <summary>全局显示磁贴标题；关闭后所有磁贴都不显示标题</summary>
+    public bool ShowTileTitles { get; set; } = true;
+    /// <summary>磁贴图标与标题的布局：Stacked（图标在上、标题在下） / Fill（图标铺满磁贴，悬停时标题叠在图标上）</summary>
+    public string TileContentLayout { get; set; } = "Stacked";
     /// <summary>分组宽度：可容纳几个中磁贴（3 或 4）</summary>
     public int GroupMediumTiles { get; set; } = 3;
     /// <summary>磁贴默认颜色，null = 系统主题色（纯色）/ 中性玻璃（半透明）</summary>

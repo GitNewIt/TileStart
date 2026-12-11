@@ -166,6 +166,46 @@ public class GroupsPanel : Panel
     /// <summary>前 count 栏的总宽度</summary>
     public double WidthOf(int count) => count <= 0 ? 0 : ColumnLeft(count - 1) + (count - 1 < colW.Length ? colW[count - 1] : TileLayout.GroupColumnWidth);
 
+    /// <summary>
+    /// 小磁贴基准尺寸改变后调用（TileLayout 已是新值）：分组的 Row 以小格为单位，而标题栏高度固定，
+    /// 直接沿用旧行号会让分组间出现或丢失空隙；这里按原来的上下间隔（整格数）换算成新行号。
+    /// </summary>
+    public void Rescale(double oldPitch)
+    {
+        double pitch = TileLayout.Pitch;
+        var placed = new List<(TileGroup g, int col, double h)>();
+        for (int i = 0; i < InternalChildren.Count; i++)
+            if ((InternalChildren[i] as FrameworkElement)?.DataContext is TileGroup g && lastHeights.TryGetValue(g, out double h))
+                placed.Add((g, ColumnOf(g, i), h));
+
+        // 并入最后一栏的分组（原栏放不下）只更新高度，它的 Row 属于原栏，保持不变
+        foreach (var column in placed.GroupBy(x => x.col))
+        {
+            double oldBottom = 0, bottom = 0;
+            foreach (var (g, _, h) in column.OrderBy(x => x.g.LayoutY))
+            {
+                // 固定的标题栏高度不变，只有磁贴区随格子缩放
+                double newH = h + Math.Round((h - GroupHeaderHeight + TileLayout.Gap) / oldPitch) * (pitch - oldPitch);
+                int gapRows = (int)Math.Floor(Math.Max(0, g.LayoutY - oldBottom) / oldPitch + 0.001);
+                double y = bottom + gapRows * pitch;
+                oldBottom = g.LayoutY + h;
+                if (g.Row != null && (g.Column ?? 0) < ColumnCount)
+                {
+                    // 有间隔时向上取整（保证仍被视为有间隔），紧贴时向下取整（排布时自动贴合）
+                    g.Row = gapRows > 0 ? (int)Math.Ceiling(Math.Round(y / pitch, 3)) : (int)Math.Floor(Math.Round(y / pitch, 3));
+                    if (gapRows > 0) y = g.Row.Value * pitch;
+                }
+                g.LayoutY = y;
+                lastHeights[g] = Math.Round(newH, 2); // 与下次排布的高度一致，不会被当成内容变化去推动下方分组
+                bottom = y + newH;
+            }
+        }
+        InvalidateMeasure();
+    }
+
+    /// <summary>分组标题栏占用的高度（26 + 下边距 8）</summary>
+    const double GroupHeaderHeight = 34;
+
     /// <summary>按各分组当前的栏和宽度，容纳全部分组所需的宽度</summary>
     public double RequiredWidth(IEnumerable<TileGroup> groups)
     {
@@ -182,6 +222,40 @@ public class GroupsPanel : Panel
         double sum = 0;
         for (int k = 0; k <= max; k++) sum += widths.GetValueOrDefault(k, TileLayout.GroupColumnWidth);
         return sum;
+    }
+
+    /// <summary>各栏宽度（栏内最宽的分组，空栏用默认宽度）；columnCount 用于没有指定栏的分组</summary>
+    static double[] NaturalWidths(IList<TileGroup> groups, int columnCount)
+    {
+        int Col(int i) => groups[i].Column ?? i % Math.Max(1, columnCount);
+        int count = 1;
+        for (int i = 0; i < groups.Count; i++) count = Math.Max(count, Col(i) + 1);
+        var widths = new double[count];
+        Array.Fill(widths, TileLayout.GroupColumnWidth);
+        for (int i = 0; i < groups.Count; i++) widths[Col(i)] = Math.Max(widths[Col(i)], groups[i].ColumnWidth);
+        return widths;
+    }
+
+    /// <summary>宽度 width 内能放下几栏（至少 1，最多为最右侧有分组的栏）</summary>
+    public static int FittingColumns(IList<TileGroup> groups, int columnCount, double width)
+    {
+        double acc = 0;
+        int n = 0;
+        foreach (double cw in NaturalWidths(groups, columnCount))
+        {
+            if (acc + cw > width + ColumnFitTolerance) break;
+            acc += cw;
+            n++;
+        }
+        return Math.Max(1, n);
+    }
+
+    /// <summary>只显示前 n 栏时所需的宽度；放不下的栏会并入第 n 栏，其中较宽的分组会撑宽该栏</summary>
+    public static double WidthOfColumns(IList<TileGroup> groups, int columnCount, int n)
+    {
+        var widths = NaturalWidths(groups, columnCount);
+        n = Math.Clamp(n, 1, widths.Length);
+        return widths.Take(n - 1).Sum() + widths.Skip(n - 1).Max();
     }
 
     protected override Size MeasureOverride(Size available)

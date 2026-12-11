@@ -40,6 +40,14 @@ public static class ThemeResources
     {
         TileLayout.GroupCells = cfg.GroupMediumTiles == 4 ? 8 : 6;
         res["GroupCells"] = TileLayout.GroupCells;
+        TileLayout.ShowTitles = cfg.ShowTileTitles;
+        // 空分组至少留出 2 行 × 4 列的放置区域
+        res["GroupMinHeight"] = 2 * TileLayout.Pitch - TileLayout.Gap;
+        res["GroupMinWidth"] = 4 * TileLayout.Pitch - TileLayout.Gap;
+        // 固定字号的动态磁贴内容随基准尺寸整体缩放
+        var scale = new ScaleTransform(TileLayout.Scale, TileLayout.Scale);
+        scale.Freeze();
+        res["TileContentScale"] = scale;
         bool light = IsLight(cfg);
         bool win11 = cfg.Style != "Win10";
         var accent = ThemeHelper.AccentBrush;
@@ -106,11 +114,20 @@ public static class ThemeResources
         }
         // 透明样式用 Win11 的居中布局（图标 + 标题上下居中），其余沿用 Win10 布局
         bool centered = mode == "Transparent";
+        // 铺满布局与磁贴样式无关，启用时取代上面两种
+        bool fill = cfg.TileContentLayout == "Fill";
+        if (fill)
+        {
+            // 铺满布局悬停时由图标自身放大反馈（见 AppTileTpl），不显示高亮背景和描边
+            res["TileHoverFill"] = Brushes.Transparent;
+            res["TileHoverStroke"] = res["TileStroke"];
+        }
         // 拖拽放置占位：比背景更深的一块
         res["TileDropFill"] = B(light ? 0x1F000000u : 0x59000000u);
         res["TileDropStroke"] = B(light ? 0x26000000u : 0x33FFFFFFu);
-        res["TileCenteredLayout"] = centered ? Visibility.Visible : Visibility.Collapsed;
-        res["TileClassicLayout"] = centered ? Visibility.Collapsed : Visibility.Visible;
+        res["TileCenteredLayout"] = !fill && centered ? Visibility.Visible : Visibility.Collapsed;
+        res["TileClassicLayout"] = !fill && !centered ? Visibility.Visible : Visibility.Collapsed;
+        res["TileFillLayout"] = fill ? Visibility.Visible : Visibility.Collapsed;
 
         ThemeHelper.TileMode = mode;
         ThemeHelper.DefaultTileHex = cfg.TileColor;
@@ -136,6 +153,8 @@ public static class ThemeResources
         res["WindowCorner"] = new CornerRadius(win11 ? WindowRadius : 0);
         res["ItemCorner"] = new CornerRadius(win11 ? 4 : 0);
         res["TileCorner"] = new CornerRadius(win11 ? 4 : 0);
+        // 铺满布局的标题底：底部圆角与应用图标自身的大圆角协调
+        res["TileTitleCorner"] = win11 ? new CornerRadius(0, 0, 16, 16) : new CornerRadius(0);
         res["FieldCorner"] = new CornerRadius(win11 ? 6 : 2);
     }
 

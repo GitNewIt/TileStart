@@ -43,8 +43,14 @@ public partial class StartWindow : Window
 
     public LiveTileService? Live { get; set; }
 
+    bool snapOnShow;
+
     public StartWindow(AppConfig cfg)
     {
+        TileLayout.Cell = cfg.TileCell; // 须在创建界面前设置，栏宽等初值由它推算
+        // 配置里的尺寸超出可调范围而被修正时，保存的窗口宽度不再匹配，首次显示时重新贴合
+        snapOnShow = cfg.TileCell != TileLayout.Cell;
+        cfg.TileCell = TileLayout.Cell;
         InitializeComponent();
         this.cfg = cfg;
         ApplyListState();
@@ -137,7 +143,9 @@ public partial class StartWindow : Window
         Show();
         shown = true;
         Live?.Start();
-        Place(rect);           // DPI 切换后再精确定位
+        UpdateLayout();
+        if (snapOnShow) { snapOnShow = false; SnapWidthToGroups(); }
+        Place(ComputeRect(anchor)); // DPI 切换、完成首次排版后再精确定位
         Activate();
         Native.ForceForeground(Hwnd);
         SearchBox.Focus();
@@ -313,11 +321,13 @@ public partial class StartWindow : Window
     void EndResize()
     {
         if (resizeHit == 0) return;
+        bool verticalOnly = resizeHit is HTTOP or HTBOTTOM;
         resizeHit = 0;
         userResizing = false;
         Mouse.OverrideCursor = null;
         if (IsMouseCaptured) ReleaseMouseCapture();
-        cfg.Width = Math.Round(ActualWidth + ListOffset);
+        // 只拖了上 / 下边时不改宽度：窗口可能正受屏幕宽度限制，实际宽度小于设定宽度
+        if (!verticalOnly) cfg.Width = Math.Round(ActualWidth + ListOffset);
         cfg.Height = Math.Round(ActualHeight);
         SnapWidthToGroups(); // 宽度收到最右侧有分组的那一栏
         ConfigStore.Save(cfg);
@@ -473,8 +483,8 @@ public partial class StartWindow : Window
     void EnsureWidthForGroups()
     {
         if (FindChild<GroupsPanel>(GroupsHost) is not { } gp || gp.ActualWidth <= 0) return;
-        double need = gp.RequiredWidth(cfg.Groups) - gp.ActualWidth;
-        if (need <= 0.5) return;
+        double need = BoardChrome() + gp.RequiredWidth(cfg.Groups) - cfg.Width;
+        if (need <= 0.5) return; // 设定宽度已足够（实际窗口可能受屏幕宽度限制）
         cfg.Width = Math.Round(cfg.Width + need + 0.5);
         Relayout();
     }
@@ -495,12 +505,32 @@ public partial class StartWindow : Window
     {
         if (FindChild<GroupsPanel>(GroupsHost) is not { } gp || gp.ActualWidth <= 0) return;
         UpdateLayout();
-        double target = gp.WidthOf(gp.UsedColumns);
-        double delta = gp.ActualWidth - target;
+        // 按设定宽度（而不是窗口实际宽度）计算：受屏幕限制时保留设定值，空间足够后能恢复原来的栏数
+        double target = SnappedWidth(cfg.Width);
+        double delta = cfg.Width - target;
         if (delta >= 0 && delta < 1) return;                      // 已贴合
         if (delta < 0 && delta > -GroupsPanel.ColumnFitTolerance / 2) return; // 略窄但在容差内，栏数不受影响
         // 向上取整，保证不会因取整比所需宽度窄
-        cfg.Width = Math.Max(MinWidth, Math.Ceiling(cfg.Width - delta));
+        cfg.Width = Math.Max(MinWidth, Math.Ceiling(target));
+    }
+
+    double boardChrome = 363;
+    /// <summary>窗口宽度中除分组区以外的部分（左侧栏、应用列表、边距；按列表展开计算，与 cfg.Width 一致）</summary>
+    double BoardChrome()
+    {
+        // 列表收起 / 展开动画期间尺寸是临时的，沿用上次的值
+        if (listClock == null && FindChild<GroupsPanel>(GroupsHost) is { ActualWidth: > 0 } gp && ActualWidth > 0)
+            boardChrome = ActualWidth - ListColumn.ActualWidth + ListWidth - gp.ActualWidth;
+        return boardChrome;
+    }
+
+    /// <summary>窗口宽度不超过 width（含应用列表）时，刚好容纳放得下的各栏所需的窗口宽度</summary>
+    double SnappedWidth(double width)
+    {
+        int count = FindChild<GroupsPanel>(GroupsHost)?.ColumnCount ?? 1;
+        double chrome = BoardChrome();
+        int n = GroupsPanel.FittingColumns(cfg.Groups, count, width - chrome);
+        return chrome + GroupsPanel.WidthOfColumns(cfg.Groups, count, n);
     }
 
     /// <summary>设置改变后，若正在显示则按新尺寸 / 位置重新摆放</summary>
@@ -598,7 +628,14 @@ public partial class StartWindow : Window
         var w = m.Work;
         double s = m.Scale;
         int gap = (int)Math.Round(cfg.Margin * s);
-        int width = (int)Math.Min((cfg.Width - ListOffset) * s, w.W - 2 * gap);
+        int maxWidth = w.W - 2 * gap;
+        int width = (int)((cfg.Width - ListOffset) * s);
+        if (width > maxWidth)
+        {
+            // 屏幕放不下全部栏：收到放得下的那几栏，右侧不留空白（设定宽度不变，调小磁贴或换大屏后自动恢复）
+            double fit = Math.Max(MinWidth, SnappedWidth(maxWidth / s + ListOffset) - ListOffset);
+            width = Math.Min(maxWidth, (int)Math.Ceiling(fit * s));
+        }
         int height = (int)Math.Min(cfg.Height * s, w.H - 2 * gap);
 
         string align = cfg.Alignment == "Auto"
@@ -697,8 +734,48 @@ public partial class StartWindow : Window
 
     int appliedGroupCells;
 
+    /// <summary>应用小磁贴基准尺寸：磁贴、图标、分组宽度按比例变化，窗口宽度同步增减以保持原有栏数</summary>
+    void ApplyTileCell()
+    {
+        if (TileLayout.Normalize(cfg.TileCell) == TileLayout.Cell) return;
+        var gp = FindChild<GroupsPanel>(GroupsHost);
+        double oldPitch = TileLayout.Pitch;
+        // 按设定宽度能放下的栏数增减窗口宽度，与是否受屏幕限制无关
+        int count = gp?.ColumnCount ?? 1;
+        int columns = GroupsPanel.FittingColumns(cfg.Groups, count, cfg.Width - BoardChrome());
+        double oldWidth = GroupsPanel.WidthOfColumns(cfg.Groups, count, columns);
+        TileLayout.Cell = cfg.TileCell;
+        foreach (var g in cfg.Groups)
+            foreach (var t in g.Tiles) t.RefreshSize();
+        if (gp == null) return;
+        gp.Rescale(oldPitch);
+        // 磁贴位置由面板按格子计算，尺寸变化不会自动触发重排
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(gp); i++)
+            FindChild<TilePanel>(VisualTreeHelper.GetChild(gp, i))?.InvalidateMeasure();
+        cfg.Width = Math.Max(560, cfg.Width + GroupsPanel.WidthOfColumns(cfg.Groups, count, columns) - oldWidth);
+    }
+
+    /// <summary>磁贴当前显示尺寸需要的图标像素：普通按 2 倍取（200% DPI 下也清晰），大磁贴图标本身较大，约 1.3 倍即可</summary>
+    int IconPixelsFor(Tile t)
+    {
+        double dip = cfg.TileContentLayout == "Fill" ? t.PixelHeight - 2 * t.FillPadding.Top : t.IconSize;
+        double want = dip * (t.Size == TileSize.Large ? 1.33 : 2);
+        return want <= 64 ? 64 : want <= 96 ? 96 : want <= 128 ? 128 : 256;
+    }
+
+    /// <summary>布局或基准尺寸改变后，按新尺寸重新取图标（取到之前先用旧图标，避免闪烁）</summary>
+    void ReloadResizedIcons()
+    {
+        var stale = cfg.Groups.SelectMany(g => g.Tiles)
+            .Where(t => t.Kind == TileKind.App && t.IconPixels != 0 && t.IconPixels != IconPixelsFor(t)).ToList();
+        if (stale.Count == 0) return;
+        IconLoader.ClearPersistentCache(); // 旧尺寸不再需要；其余磁贴仍持有自己的图标
+        foreach (var t in stale) LoadIcon(t);
+    }
+
     public void ApplyAppearance()
     {
+        ApplyTileCell();
         ThemeResources.Apply(Resources, cfg);
         FindChild<GroupsPanel>(GroupsHost)?.InvalidateMeasure();
         if (appliedGroupCells != 0 && appliedGroupCells != TileLayout.GroupCells)
@@ -741,7 +818,13 @@ public partial class StartWindow : Window
             ? new SolidColorBrush(tc)
             : ThemeHelper.AccentBrush;
         foreach (var g in cfg.Groups)
-            foreach (var t in g.Tiles) t.RefreshBackground();
+            foreach (var t in g.Tiles)
+            {
+                t.RefreshBackground();
+                t.RefreshTitle();
+            }
+
+        ReloadResizedIcons();
     }
 
     string? loadedImagePath;
@@ -2374,9 +2457,12 @@ public partial class StartWindow : Window
 
     void LoadIcon(Tile t)
     {
-        if (t.Kind != TileKind.App || t.Icon != null) return;
-        // 大磁贴显示 96 DIP（取 128px 足够清晰），其余磁贴显示 26~32 DIP（取 64px 在 200% DPI 下也清晰）
-        IconLoader.Request(t.Target, t.Size == TileSize.Large ? 128 : 64, img => t.Icon = img, persistent: true);
+        if (t.Kind != TileKind.App) return;
+        int px = IconPixelsFor(t);
+        if (t.Icon != null && t.IconPixels == px) return;
+        t.IconPixels = px;
+        // 连续调整尺寸时，较早请求的结果可能后到，尺寸不符则丢弃
+        IconLoader.Request(t.Target, px, img => { if (t.IconPixels == px) t.Icon = img; }, persistent: true);
     }
 
     // ===================== 右键菜单 =====================
@@ -2441,7 +2527,11 @@ public partial class StartWindow : Window
         menu.Items.Add(colorMenu);
 
         if (t.Kind is TileKind.App or TileKind.Photos)
-            menu.Items.Add(MI("显示标题", () => { t.ShowTitle = !t.ShowTitle; ConfigStore.Save(cfg); }, t.ShowTitle));
+        {
+            var showTitle = MI("显示标题", () => { t.ShowTitle = !t.ShowTitle; ConfigStore.Save(cfg); }, t.ShowTitle);
+            showTitle.IsEnabled = cfg.ShowTileTitles; // 全局已隐藏标题时单独设置不起作用
+            menu.Items.Add(showTitle);
+        }
 
         menu.Items.Add(MI("重命名…", () =>
         {
@@ -2546,6 +2636,26 @@ public partial class StartWindow : Window
             var title = WithDialog(() => InputDialog.Ask(this, "磁贴名称", GuessTitle(target)));
             Pin(string.IsNullOrWhiteSpace(title) ? GuessTitle(target) : title.Trim(), target.Trim());
         }, glyph: "\uE71B"));
+
+        menu.Items.Add(new Separator());
+        menu.Items.Add(MI("显示磁贴标题", () =>
+        {
+            cfg.ShowTileTitles = !cfg.ShowTileTitles;
+            ApplyAppearance();
+            ConfigStore.Save(cfg);
+        }, cfg.ShowTileTitles));
+        var layoutMenu = MI("图标与标题布局", glyph: "\uE8A9");
+        foreach (var (name, value) in new[] { ("图标在上，标题在下", "Stacked"), ("图标铺满，悬停显示标题", "Fill") })
+        {
+            var v = value;
+            layoutMenu.Items.Add(MI(name, () =>
+            {
+                cfg.TileContentLayout = v;
+                ApplyAppearance();
+                ConfigStore.Save(cfg);
+            }, cfg.TileContentLayout == v));
+        }
+        menu.Items.Add(layoutMenu);
 
         menu.Items.Add(new Separator());
         menu.Items.Add(MI("刷新应用列表", () => _ = RefreshAppsAsync(), glyph: "\uE72C"));
