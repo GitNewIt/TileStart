@@ -204,6 +204,13 @@ public static class AppCatalog
         return new Result(roots, all);
     }
 
+    /// <summary>是否为开始菜单 Programs 目录（公共或当前用户）下的文件</summary>
+    public static bool IsInStartMenu(string? path) =>
+        !string.IsNullOrEmpty(path) && File.Exists(path)
+        && new[] { Environment.SpecialFolder.CommonPrograms, Environment.SpecialFolder.Programs }
+            .Select(Environment.GetFolderPath)
+            .Any(root => root.Length > 0 && path.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase));
+
     public static int LetterOrder(string letter) => letter == "#" ? 0 : letter[0] - 'A' + 1;
 
     static AppNode? MakeApp(string file)

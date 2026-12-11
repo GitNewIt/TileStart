@@ -70,6 +70,15 @@
                 </Border>
                 <Border Style="{StaticResource Card}">
                     <DockPanel>
+                        <CheckBox MinWidth="0" VerticalAlignment="Center" x:Name="ChkShowAfterPin" DockPanel.Dock="Right" Checked="Changed" Unchecked="Changed"/>
+                        <StackPanel Style="{StaticResource RowText}">
+                            <TextBlock Text="从右键菜单固定后打开开始屏幕" Style="{StaticResource RowTitle}"/>
+                            <TextBlock Text="固定完成后自动打开开始屏幕并高亮该磁贴；关闭时在后台静默固定" Style="{StaticResource RowDesc}"/>
+                        </StackPanel>
+                    </DockPanel>
+                </Border>
+                <Border Style="{StaticResource Card}">
+                    <DockPanel>
                         <CheckBox MinWidth="0" VerticalAlignment="Center" x:Name="ChkTrayIcon" DockPanel.Dock="Right" Checked="Changed" Unchecked="Changed"/>
                         <StackPanel Style="{StaticResource RowText}">
                             <TextBlock Text="显示托盘图标" Style="{StaticResource RowTitle}"/>

@@ -81,6 +81,7 @@ public partial class SettingsWindow : Window
     {
         ChkAutoStart.IsChecked = SafeAutoStart();
         ChkContextMenu.IsChecked = SafeContextMenu();
+        ChkShowAfterPin.IsChecked = cfg.ShowAfterPin;
         ChkTrayIcon.IsChecked = cfg.ShowTrayIcon;
         ChkAutoUpdate.IsChecked = cfg.AutoCheckUpdate;
         ChkWinKey.IsChecked = cfg.TakeOverWinKey;
@@ -156,6 +157,7 @@ public partial class SettingsWindow : Window
             return;
         }
 
+        cfg.ShowAfterPin = ChkShowAfterPin.IsChecked == true;
         cfg.ShowTrayIcon = ChkTrayIcon.IsChecked == true;
         cfg.AutoCheckUpdate = ChkAutoUpdate.IsChecked == true;
         cfg.TakeOverWinKey = ChkWinKey.IsChecked == true;

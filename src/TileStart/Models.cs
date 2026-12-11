@@ -234,6 +234,8 @@ public class AppConfig
     public bool TakeOverStartButton { get; set; } = true;
     /// <summary>在任务栏通知区域显示托盘图标</summary>
     public bool ShowTrayIcon { get; set; } = true;
+    /// <summary>从资源管理器右键菜单固定后，打开开始屏幕并高亮该磁贴；默认关闭（静默固定）</summary>
+    public bool ShowAfterPin { get; set; }
     /// <summary>后台自动检查新版本（仅安装版），默认关闭</summary>
     public bool AutoCheckUpdate { get; set; }
     /// <summary>已弹过通知的新版本号，同一版本只提醒一次</summary>

@@ -1272,8 +1272,63 @@ public partial class StartWindow : Window
                 menu.Items.Add(MI("以管理员身份运行", () => { HideStart(); Launcher.Launch(n.Target, admin: true); }, glyph: "\uE7EF"));
                 menu.Items.Add(MI("打开文件位置", () => { HideStart(); Launcher.OpenLocation(n.Target); }, glyph: "\uE838"));
             }
+            // 商店应用没有快捷方式文件，不提供删除
+            if (AppCatalog.IsInStartMenu(n.Target))
+            {
+                menu.Items.Add(new Separator());
+                menu.Items.Add(MI("删除", () => DeleteApp(n), glyph: "\uE74D"));
+            }
         }
         OpenMenu(menu, (FrameworkElement)sender);
+    }
+
+    /// <summary>把应用在开始菜单中的快捷方式移到回收站，并从列表和磁贴区移除；不卸载程序本身</summary>
+    void DeleteApp(AppNode n)
+    {
+        string path = n.Target!;
+        bool pinned = IsPinned(path);
+        string message = "会把它在开始菜单中的快捷方式移到回收站，不会卸载程序。"
+                         + (pinned ? "\n已固定的磁贴也会一并取消固定。" : "");
+        bool deleted = WithDialog(() =>
+        {
+            if (!ConfirmDialog.Ask(this, "删除", $"删除「{n.Name}」？", message, "删除", ThemeResources.IsLight(cfg))) return false;
+            try
+            {
+                // 公共开始菜单中的快捷方式可能需要管理员权限，由系统自行弹出授权
+                if (File.Exists(path))
+                    Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(path,
+                        Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs,
+                        Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
+            }
+            catch (OperationCanceledException) { } // 用户取消了授权
+            catch (Exception ex)
+            {
+                App.Log(ex);
+                MessageBox.Show(this, $"无法删除「{n.Name}」：{ex.Message}", "TileStart", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            return !File.Exists(path);
+        });
+        if (!deleted) return;
+        RemoveFromAppList(n);
+        if (pinned) UnpinTarget(path);
+    }
+
+    /// <summary>只移除这一项（以及因此变空的文件夹、字母标题），不重新扫描，保留滚动位置和文件夹展开状态</summary>
+    void RemoveFromAppList(AppNode n)
+    {
+        allApps.Remove(n);
+        appItems.Remove(n);
+        var root = n;
+        if (appRoots.FirstOrDefault(r => r.Children.Contains(n)) is { } folder)
+        {
+            folder.Children.Remove(n);
+            if (folder.Children.Count > 0) return;
+            root = folder;
+            appItems.Remove(folder);
+        }
+        appRoots.Remove(root);
+        if (appRoots.Any(r => r.Letter == root.Letter)) return;
+        if (appItems.FirstOrDefault(i => i.Kind == AppNodeKind.Header && i.Name == root.Letter) is { } header) appItems.Remove(header);
     }
 
     /// <summary>磁贴区是否已有指向该目标的应用磁贴（拖动中的临时磁贴不算）</summary>
@@ -1289,7 +1344,7 @@ public partial class StartWindow : Window
         foreach (var a in allApps) a.IsPinned = a.Target != null && pinned.Contains(a.Target);
     }
 
-    /// <summary>从外部（如资源管理器右键菜单）固定程序、快捷方式或文件夹，并弹出开始屏幕高亮提示</summary>
+    /// <summary>从外部（如资源管理器右键菜单）固定程序、快捷方式或文件夹；是否弹出开始屏幕并高亮由设置决定</summary>
     public void PinFromExternal(string rawPath)
     {
         if (string.IsNullOrWhiteSpace(rawPath)) return;
@@ -1304,7 +1359,12 @@ public partial class StartWindow : Window
         if (isDir)
             path = Path.TrimEndingDirectorySeparator(path);
 
-        ShowStart();
+        if (cfg.ShowAfterPin) ShowStart();
+        else if (!IsVisible)
+        {
+            PinSilently(path, isDir);
+            return;
+        }
 
         // 若已固定过，则直接滚动并闪烁已有磁贴，不重复添加
         foreach (var g in cfg.Groups)
@@ -1318,13 +1378,41 @@ public partial class StartWindow : Window
             }
         }
 
+        Pin(PinName(path, isDir), path);
+    }
+
+    static string PinName(string path, bool isDir)
+    {
         string name = isDir
             ? new DirectoryInfo(path).Name
             : Path.GetFileNameWithoutExtension(path);
-        if (string.IsNullOrWhiteSpace(name))
-            name = Path.GetFileName(path);
+        return string.IsNullOrWhiteSpace(name) ? Path.GetFileName(path) : name;
+    }
 
-        Pin(name, path);
+    /// <summary>开始屏幕未显示时在后台固定：新磁贴的位置取决于实际排布，所以隐身显示（不抢焦点）完成排布后再隐藏</summary>
+    void PinSilently(string path, bool isDir)
+    {
+        if (!IsPinned(path))
+        {
+            idleTrimTimer?.Stop();
+            ShowActivated = false;
+            Cloak(true);
+            try
+            {
+                var anchor = ResolveAnchor(null);
+                Place(ComputeRect(anchor));
+                Show();
+                UpdateLayout();
+                Place(ComputeRect(anchor)); // 首次排版、DPI 切换后再按实际尺寸排布
+                Pin(PinName(path, isDir), path);
+            }
+            finally
+            {
+                Hide();
+                ShowActivated = true;
+            }
+        }
+        ScheduleIdleTrim();
     }
 
     void Pin(string title, string target)
