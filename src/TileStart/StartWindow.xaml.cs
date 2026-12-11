@@ -116,6 +116,10 @@ public partial class StartWindow : Window
     {
         idleTrimTimer?.Stop();
         RefreshPinned();
+        // 刚登录时 Shell 未就绪而没取到的磁贴图标，在这里补取
+        foreach (var g in cfg.Groups)
+            foreach (var t in g.Tiles)
+                if (t.Icon == null) LoadIcon(t);
         if (!IsVisible && listPeek) { listPeek = false; ApplyListState(); }
         if (!ListHidden)
         {

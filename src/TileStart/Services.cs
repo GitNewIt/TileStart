@@ -197,7 +197,8 @@ public static class IconLoader
             {
                 try { img = Load(req.Path, req.Size); } catch { img = null; }
                 // 若加载期间已被清空，则不再写回临时缓存
-                if (req.Persistent || req.Gen == transientGen)
+                // 刚登录时 Shell 可能尚未就绪，磁贴图标取不到时不缓存，下次显示再重试
+                if (req.Persistent ? img != null : req.Gen == transientGen)
                     cache[key] = img;
             }
             if (!req.Persistent && req.Gen != transientGen) continue;
@@ -566,9 +567,140 @@ public static class AutoStart
         set
         {
             using var k = Registry.CurrentUser.CreateSubKey(RunKey);
-            if (value) k.SetValue(Name, $"\"{Environment.ProcessPath}\" --background");
+            if (value) k.SetValue(Name, Command);
             else k.DeleteValue(Name, false);
+            _ = Task.Run(LogonTask.Sync);
         }
+    }
+
+    static string Command => $"\"{Environment.ProcessPath}\" --background";
+
+    /// <summary>启动项存在，且没有在任务管理器 / 系统设置的"启动应用"里被禁用</summary>
+    public static bool IsActive
+    {
+        get
+        {
+            if (!IsEnabled) return false;
+            using var k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
+            // 首字节为奇数表示已禁用
+            return k?.GetValue(Name) is not byte[] { Length: > 0 } state || (state[0] & 1) == 0;
+        }
+    }
+
+    /// <summary>启动项指向当前这份程序（避免开发版 / 便携版改动安装版的计划任务）</summary>
+    public static bool IsOwnedByThisExe
+    {
+        get
+        {
+            using var k = Registry.CurrentUser.OpenSubKey(RunKey);
+            return string.Equals(k?.GetValue(Name) as string, Command, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+}
+
+/// <summary>
+/// 登录时立即启动的计划任务。资源管理器要等桌面初始化完成后才逐个执行 Run 启动项，开机时可能晚一两分钟，
+/// 期间 Win 键和开始按钮仍是系统原版；计划任务由任务计划服务在登录时直接触发，不必排队。
+/// Run 启动项保留：它是"开机自动启动"开关的唯一依据，也在计划任务创建失败时兜底。
+/// </summary>
+public static class LogonTask
+{
+    public const string StartArg = "--logon";
+    public const string RemoveArg = "--remove-logon-task";
+
+    static readonly object gate = new();
+
+    static string Sid => System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value;
+    /// <summary>任务名全机共用，带上 SID 以区分用户</summary>
+    static string TaskName => "TileStart-" + Sid;
+
+    /// <summary>让计划任务与"开机自动启动"的状态一致；会启动 schtasks，请在后台线程调用</summary>
+    public static void Sync()
+    {
+        try
+        {
+            lock (gate)
+            {
+                var (code, xml) = Run("/Query", "/TN", TaskName, "/XML");
+                bool exists = code == 0;
+                if (!AutoStart.IsActive)
+                {
+                    if (exists) Run("/Delete", "/TN", TaskName, "/F");
+                    return;
+                }
+                if (!AutoStart.IsOwnedByThisExe) return;
+                string exe = System.Security.SecurityElement.Escape(Environment.ProcessPath!);
+                if (exists && xml.Contains(exe, StringComparison.OrdinalIgnoreCase)) return;
+                Create(exe);
+            }
+        }
+        catch (Exception ex) { App.Log(ex); }
+    }
+
+    public static void Remove()
+    {
+        try { lock (gate) Run("/Delete", "/TN", TaskName, "/F"); }
+        catch (Exception ex) { App.Log(ex); }
+    }
+
+    static void Create(string escapedExe)
+    {
+        // 优先级默认为 7（低于正常，且会被由本程序启动的应用继承），这里改为 5（正常）；
+        // 默认的"仅接通电源时运行"和"运行 3 天后终止"也要关掉
+        string xml = $"""
+            <?xml version="1.0" encoding="UTF-16"?>
+            <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+              <RegistrationInfo><Description>登录时立即启动 TileStart</Description></RegistrationInfo>
+              <Triggers><LogonTrigger><UserId>{Sid}</UserId></LogonTrigger></Triggers>
+              <Principals>
+                <Principal id="Author">
+                  <UserId>{Sid}</UserId>
+                  <LogonType>InteractiveToken</LogonType>
+                  <RunLevel>LeastPrivilege</RunLevel>
+                </Principal>
+              </Principals>
+              <Settings>
+                <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+                <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+                <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+                <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+                <Priority>5</Priority>
+              </Settings>
+              <Actions Context="Author">
+                <Exec><Command>{escapedExe}</Command><Arguments>--background {StartArg}</Arguments></Exec>
+              </Actions>
+            </Task>
+            """;
+        string file = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(file, xml, System.Text.Encoding.Unicode);
+            var (code, output) = Run("/Create", "/TN", TaskName, "/XML", file, "/F");
+            if (code != 0) App.Log(new Exception($"创建登录计划任务失败（{code}）：{output}"));
+        }
+        finally { File.Delete(file); }
+    }
+
+    static (int Code, string Output) Run(params string[] args)
+    {
+        // schtasks 按系统代码页输出，路径含中文时须用同样的编码读取
+        System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
+        var encoding = System.Text.Encoding.GetEncoding(CultureInfo.InstalledUICulture.TextInfo.OEMCodePage);
+        var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe"))
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = encoding,
+            StandardErrorEncoding = encoding,
+        };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        using var p = Process.Start(psi)!;
+        var error = p.StandardError.ReadToEndAsync();
+        string output = p.StandardOutput.ReadToEnd();
+        p.WaitForExit();
+        return (p.ExitCode, output + error.Result);
     }
 }
 

@@ -114,6 +114,7 @@ public sealed class StartButtonHook : IDisposable
     void LocateLoop()
     {
         var cache = new Dictionary<IntPtr, AutomationElement>();
+        long fastUntil = Environment.TickCount64 + 120_000;
         while (!disposed)
         {
             try
@@ -149,8 +150,8 @@ public sealed class StartButtonHook : IDisposable
             }
             catch (Exception ex) { App.Log(ex); }
 
-            // 常规 3 秒检查一次即可；分辨率变化或 Dispose 时通过 wake 立即唤醒
-            wake.Wait(3000);
+            // 常规 3 秒检查一次即可；刚登录、任务栏还没出现时加快重试（限启动后 2 分钟内）；分辨率变化或 Dispose 时通过 wake 立即唤醒
+            wake.Wait(buttons.Length == 0 && Environment.TickCount64 < fastUntil ? 500 : 3000);
             wake.Reset();
         }
     }
@@ -202,6 +203,6 @@ public sealed class StartButtonHook : IDisposable
         wake.Set();
         hook?.Dispose();
         hook = null;
-        wake.Dispose();
+        // 不释放 wake：定位线程可能正要调用 Reset，释放后会抛异常导致退出时崩溃
     }
 }

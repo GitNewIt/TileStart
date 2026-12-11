@@ -72,6 +72,10 @@ Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags
 ; 程序内一键更新（/UPDATE=1）：静默安装完成后以原用户身份重新启动
 Filename: "{app}\{#AppExe}"; Parameters: "--background"; Flags: nowait runasoriginaluser skipifnotsilent; Check: IsAppUpdate
 
+[UninstallRun]
+; 清理程序创建的登录计划任务（见 Services.cs 的 LogonTask）
+Filename: "{app}\{#AppExe}"; Parameters: "--remove-logon-task"; Flags: runhidden; RunOnceId: "RemoveLogonTask"
+
 [Code]
 var
   RestoreNeeded: Boolean;

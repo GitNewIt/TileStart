@@ -36,6 +36,21 @@ public partial class App : Application
 
         base.OnStartup(e);
 
+        if (e.Args.Contains(LogonTask.RemoveArg))
+        {
+            // 卸载程序调用：清理登录计划任务后立即退出
+            LogonTask.Remove();
+            Shutdown();
+            return;
+        }
+        if (e.Args.Contains(LogonTask.StartArg) && !AutoStart.IsActive)
+        {
+            // 用户在任务管理器等处关闭了启动项：计划任务随之失效
+            LogonTask.Remove();
+            Shutdown();
+            return;
+        }
+
         string? pinPath = TryGetPinPath(e.Args);
 
         mutex = new Mutex(true, MutexName, out bool created);
@@ -44,7 +59,7 @@ public partial class App : Application
             // 已在运行：若带 --pin 参数则通过命名管道转发给原实例，否则通知原实例显示开始屏幕
             if (!string.IsNullOrWhiteSpace(pinPath))
                 SendPinToRunningInstance(pinPath);
-            else
+            else if (!e.Args.Contains("--background")) // 登录时计划任务已先启动，随后执行的 Run 启动项静默退出
                 try { EventWaitHandle.OpenExisting(ShowEventName).Set(); } catch { }
             Shutdown();
             return;
@@ -97,6 +112,8 @@ public partial class App : Application
         else if (e.Args.Contains("--settings")) ShowSettings();
         else if (!e.Args.Contains("--background")) win.ShowStart();
         else win.ScheduleIdleTrim();
+
+        _ = Task.Run(LogonTask.Sync);
     }
 
     /// <summary>从命令行参数中解析 --pin &lt;路径&gt;，并修正 Windows 对根目录 \"C:\\\" 的转义</summary>
