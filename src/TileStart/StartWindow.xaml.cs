@@ -371,6 +371,53 @@ public partial class StartWindow : Window
         if (changed) gp.InvalidateMeasure();
     }
 
+    /// <summary>
+    /// 能否在分组 g 右侧新开一栏放拖动中的磁贴（x 为鼠标相对 g 左边缘的横坐标）。
+    /// 新建后 g 若会收回默认宽度，鼠标须已越过收回后的栏宽；屏幕也须放得下新栏。
+    /// 否则新建后鼠标仍落在 g 上，会立刻移回并再次加宽，反复跳动。
+    /// </summary>
+    bool CanOpenColumnRightOf(TileGroup g, Tile t, double x)
+    {
+        if (FindChild<GroupsPanel>(GroupsHost) is not { } gp) return false;
+        // 与 ShrinkWidenedGroups 的条件一致（t 会被移走，不计入）
+        bool WillShrink(TileGroup o) => o.Cells > TileLayout.GroupCells
+            && !o.Tiles.Any(y => y != t && (y.Col ?? y.LayoutCol) + y.ColSpan > TileLayout.GroupCells);
+        int col = gp.ColumnOf(g, cfg.Groups.IndexOf(g));
+        var widths = ColumnWidths(gp, col + 2, o => WillShrink(o) ? TileLayout.GroupColumnWidth : o.ColumnWidth);
+        return (!WillShrink(g) || x >= widths[col]) && FitsScreen(widths.Sum());
+    }
+
+    /// <summary>分组 g 加宽为 4 个中磁贴后屏幕是否仍放得下现有各栏（放不下时最右一栏会被并入前一栏，占位随之来回跳动）</summary>
+    bool CanWiden(TileGroup g)
+    {
+        if (FindChild<GroupsPanel>(GroupsHost) is not { } gp) return false;
+        double wide = g.ColumnWidth + (8 - g.EffectiveCells) * TileLayout.Pitch;
+        return FitsScreen(ColumnWidths(gp, gp.UsedColumns, o => o == g ? wide : o.ColumnWidth).Sum());
+    }
+
+    /// <summary>前 count 栏各自的宽度，分组宽度由 widthOf 给出</summary>
+    double[] ColumnWidths(GroupsPanel gp, int count, Func<TileGroup, double> widthOf)
+    {
+        var widths = new double[count];
+        Array.Fill(widths, TileLayout.GroupColumnWidth);
+        for (int i = 0; i < cfg.Groups.Count; i++)
+        {
+            var o = cfg.Groups[i];
+            int k = o.Column ?? gp.ColumnOf(o, i);
+            if (k < count) widths[k] = Math.Max(widths[k], widthOf(o));
+        }
+        return widths;
+    }
+
+    /// <summary>分组区总宽为 boardWidth 时，窗口在当前显示器上是否放得下</summary>
+    bool FitsScreen(double boardWidth)
+    {
+        if (currentAnchor is not { } a) return true;
+        double s = a.Monitor.Scale;
+        double maxWidth = (a.Monitor.Work.W - 2 * (int)Math.Round(cfg.Margin * s)) / s + ListOffset;
+        return BoardChrome() + boardWidth <= maxWidth + GroupsPanel.ColumnFitTolerance;
+    }
+
     /// <summary>在分组 g 右侧一栏实时新建分组（与 g 顶部对齐），把拖动中的磁贴放进去，窗口随之加宽</summary>
     void NewGroupRightOf(TileGroup g, Tile t)
     {
@@ -378,8 +425,9 @@ public partial class StartWindow : Window
         ClearSwap();
         if (FindChild<GroupsPanel>(GroupsHost) is not { } gp) return;
         if (g == tempGroup) return; // 已经在新建的分组里
-        FreezeGroupPositions();
         int col = gp.ColumnOf(g, cfg.Groups.IndexOf(g)) + 1;
+        if (tempGroup != null && tempGroup.Column == col && tempGroup.Tiles.Contains(t)) return; // 已在右侧新栏，不重复移入
+        FreezeGroupPositions();
         GroupOf(t)?.Tiles.Remove(t);
         t.Row = 0;
         t.Col = 0;
@@ -1797,14 +1845,14 @@ public partial class StartWindow : Window
         }
         int panelCols = panel.ActualColumns;
         double ghostRight = p.X - ox + t.PixelWidth;
-        if (g.EffectiveCells >= 8 && ghostRight > panel.ActualWidth + TileLayout.Pitch / 2)
+        if (g.EffectiveCells >= 8 && ghostRight > panel.ActualWidth + TileLayout.Pitch / 2 && CanOpenColumnRightOf(g, t, p.X))
         {
             // 已是 4 个中磁贴宽仍继续往右拖：在右侧新建一个分组栏，磁贴放进新分组
             NewGroupRightOf(g, t);
             return;
         }
         // 在分组第一行拖到右边缘之外（阈值比收回时多几像素，避免在边界上来回加宽 / 收回）
-        bool wantWiden = !dropping && g.EffectiveCells < 8 && r <= 0 && ghostRight > panel.ActualWidth + TileLayout.Pitch * 0.6 && p.X <= panel.ActualWidth + 2 * TileLayout.Pitch + 24;
+        bool wantWiden = !dropping && g.EffectiveCells < 8 && r <= 0 && ghostRight > panel.ActualWidth + TileLayout.Pitch * 0.6 && p.X <= panel.ActualWidth + 2 * TileLayout.Pitch + 24 && CanWiden(g);
         // 拖动中只是掠过时不加宽：需在该位置停留片刻（由计时器触发，鼠标静止也能生效；松手时不加宽），避免窗口跳动
         if (!wantWiden) CancelWiden();
         else if (widenGroup != g)
@@ -1960,13 +2008,13 @@ public partial class StartWindow : Window
     {
         var gp = FindChild<GroupsPanel>(GroupsHost);
         int cursorCol = gp?.ColumnAt(e.GetPosition(gp).X) ?? 0;
-        // 鼠标所在栏里是否有别的分组（只含拖动磁贴的临时分组不算）
+        // 鼠标所在栏里是否有别的分组。只含拖动磁贴的临时分组也算：否则刚在右侧新栏建好分组，
+        // 磁贴又被判回左侧分组（加宽 → 再新建），占位会在两栏之间反复跳动
         bool ColumnHasGroups(int col)
         {
             if (gp == null) return false;
             for (int j = 0; j < GroupsHost.Items.Count; j++)
-                if (GroupsHost.Items[j] is TileGroup o && gp.ColumnOf(o, j) == col
-                    && !(o == tempGroup && o.Tiles.All(x => x == dragTile))) return true;
+                if (GroupsHost.Items[j] is TileGroup o && gp.ColumnOf(o, j) == col) return true;
             return false;
         }
         for (int i = 0; i < GroupsHost.Items.Count; i++)
