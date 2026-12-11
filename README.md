@@ -2,6 +2,18 @@
 
 在 Windows 11 上还原 Windows 10 风格的磁贴开始屏幕（WPF / .NET 10）。
 
+![浅色模式](docs/screenshots/start-light.png)
+
+## 截图
+
+| 深色模式，半透明玻璃卡片 | 图标铺满，悬停显示标题 |
+|---|---|
+| ![深色模式，半透明玻璃卡片](docs/screenshots/start-dark.png) | ![图标铺满布局](docs/screenshots/start-fill.png) |
+
+| 设置中心 | 关于与更新 |
+|---|---|
+| ![设置中心](docs/screenshots/settings.png) | ![关于与更新](docs/screenshots/about.png) |
+
 ## 功能
 
 - **接管 Win 键**：单击 Win 键打开磁贴开始屏幕，系统开始菜单不再弹出；Win+E、Win+D 等组合键照常可用。可在托盘菜单里关闭。
@@ -60,6 +72,7 @@ dotnet build
 ```
 src/TileStart/     源代码（WPF 项目）
 installer/         Inno Setup 安装脚本
+docs/screenshots/  README 截图
 build.ps1          打包脚本
 ```
 
