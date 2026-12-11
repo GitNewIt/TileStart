@@ -566,6 +566,17 @@ public partial class StartWindow : Window
         cfg.Width = Math.Max(MinWidth, Math.Ceiling(target));
     }
 
+    /// <summary>取消固定 / 删除分组后：收回不再需要的加宽，并把窗口宽度收到最右侧有分组的那一栏</summary>
+    void SnapAfterRemoval()
+    {
+        NormalizeGroupWidths();
+        FindChild<GroupsPanel>(GroupsHost)?.InvalidateMeasure();
+        if (!IsVisible) { snapOnShow = true; return; } // 未显示时没有可靠的布局尺寸，下次显示时再贴合
+        double old = cfg.Width;
+        SnapWidthToGroups();
+        if (cfg.Width != old) Relayout();
+    }
+
     double boardChrome = 363;
     /// <summary>窗口宽度中除分组区以外的部分（左侧栏、应用列表、边距；按列表展开计算，与 cfg.Width 一致）</summary>
     double BoardChrome()
@@ -2710,7 +2721,8 @@ public partial class StartWindow : Window
             var g = GroupOf(t);
             g?.Tiles.Remove(t);
             if (g is { Tiles.Count: 0 }) cfg.Groups.Remove(g);
-            else if (g != null && CompactEmptyRows(g)) FindChild<GroupsPanel>(GroupsHost)?.InvalidateMeasure();
+            else if (g != null) CompactEmptyRows(g);
+            SnapAfterRemoval();
             ConfigStore.Save(cfg);
             RefreshPinned();
         }, glyph: "\uE77A"));
@@ -2720,7 +2732,6 @@ public partial class StartWindow : Window
 
     void UnpinTarget(string target)
     {
-        bool compacted = false;
         foreach (var g in cfg.Groups.ToList())
         {
             bool removed = false;
@@ -2730,9 +2741,9 @@ public partial class StartWindow : Window
                 removed = true;
             }
             if (g.Tiles.Count == 0) cfg.Groups.Remove(g);
-            else if (removed && CompactEmptyRows(g)) compacted = true;
+            else if (removed) CompactEmptyRows(g);
         }
-        if (compacted) FindChild<GroupsPanel>(GroupsHost)?.InvalidateMeasure();
+        SnapAfterRemoval();
         ConfigStore.Save(cfg);
         RefreshPinned();
     }
@@ -2835,13 +2846,15 @@ public partial class StartWindow : Window
         UpdateLayout();
         // 撤销用快照：分组在列表中的位置、各磁贴原坐标
         int index = cfg.Groups.IndexOf(g);
+        double width = cfg.Width;
         var own = g.Tiles.Select(x => (x, x.Row, x.Col)).ToList();
 
         if (g.Tiles.Count == 0)
         {
             cfg.Groups.Remove(g);
+            SnapAfterRemoval();
             ConfigStore.Save(cfg);
-            ShowUndo($"已删除分组「{g.Name}」", () => RestoreGroup(g, index, own, null, null));
+            ShowUndo($"已删除分组「{g.Name}」", () => RestoreGroup(g, index, width, own, null, null));
             return;
         }
 
@@ -2854,9 +2867,10 @@ public partial class StartWindow : Window
         if (target == null)
         {
             cfg.Groups.Remove(g);
+            SnapAfterRemoval();
             ConfigStore.Save(cfg);
             RefreshPinned();
-            ShowUndo($"已删除分组「{g.Name}」，{own.Count} 个磁贴已取消固定", () => RestoreGroup(g, index, own, null, null));
+            ShowUndo($"已删除分组「{g.Name}」，{own.Count} 个磁贴已取消固定", () => RestoreGroup(g, index, width, own, null, null));
             return;
         }
         var targetOwn = target.Tiles.Select(x => (x, x.Row, x.Col)).ToList();
@@ -2882,14 +2896,15 @@ public partial class StartWindow : Window
         UpdateLayout();
         foreach (var x in target.Tiles)
             if (x.LayoutRow >= 0) { x.Row = x.LayoutRow; x.Col = x.LayoutCol; }
+        SnapAfterRemoval();
         ConfigStore.Save(cfg);
         RevealTile(target, moved[0]);
         string tn = string.IsNullOrWhiteSpace(target.Name) ? "未命名分组" : $"「{target.Name}」";
-        ShowUndo($"已删除分组「{g.Name}」，{moved.Count} 个磁贴已移到{tn}", () => RestoreGroup(g, index, own, target, targetOwn));
+        ShowUndo($"已删除分组「{g.Name}」，{moved.Count} 个磁贴已移到{tn}", () => RestoreGroup(g, index, width, own, target, targetOwn));
     }
 
-    /// <summary>撤销删除：磁贴回到原分组原位置，目标分组恢复原状</summary>
-    void RestoreGroup(TileGroup g, int index, List<(Tile t, int? row, int? col)> own,
+    /// <summary>撤销删除：磁贴回到原分组原位置，目标分组和窗口宽度恢复原状</summary>
+    void RestoreGroup(TileGroup g, int index, double width, List<(Tile t, int? row, int? col)> own,
                       TileGroup? target, List<(Tile t, int? row, int? col)>? targetOwn)
     {
         if (target != null)
@@ -2901,6 +2916,7 @@ public partial class StartWindow : Window
         foreach (var (t, row, col) in own) { t.Row = row; t.Col = col; g.Tiles.Add(t); }
         cfg.Groups.Insert(Math.Clamp(index, 0, cfg.Groups.Count), g);
         FindChild<GroupsPanel>(GroupsHost)?.InvalidateMeasure();
+        if (cfg.Width < width) { cfg.Width = width; Relayout(); }
         ConfigStore.Save(cfg);
         RefreshPinned();
     }
