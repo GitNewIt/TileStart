@@ -98,7 +98,9 @@ public static class TileStartup
             Marshal.ThrowExceptionForHR(link.SetWorkingDirectory(effectiveDirectory));
             string folder = Path.Combine(ConfigStore.Dir, "PinnedShortcuts");
             Directory.CreateDirectory(folder);
-            string destination = Path.Combine(folder, "tile-" + Guid.NewGuid().ToString("N") + ".lnk");
+            string name = PinnedShortcuts.SafeName(string.IsNullOrWhiteSpace(tile.Title)
+                ? Path.GetFileNameWithoutExtension(template) : tile.Title);
+            string destination = Path.Combine(folder, $"{name}_tile-{Guid.NewGuid().ToString("N")[..8]}.lnk");
             temporary = destination + ".tmp";
             ((IPersistFile)instance).Save(temporary, false);
             File.Move(temporary, destination);
