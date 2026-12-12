@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+using System.Text;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -148,7 +150,7 @@ public static class Launcher
     public static bool IsFileSystemPath(string? p) => !string.IsNullOrEmpty(p) && (File.Exists(p) || Directory.Exists(p));
 }
 
-/// <summary>在专用 STA 线程上通过 IShellItemImageFactory 取高清图标（支持 exe / lnk / 文件夹 / UWP 应用）</summary>
+/// <summary>在专用 STA 线程上优先提取原始图标资源，文件夹和 UWP 等项目通过 Shell 加载</summary>
 public static class IconLoader
 {
     readonly record struct Req(string Path, int Size, bool Persistent, int Gen, Action<ImageSource?> Callback);
@@ -212,48 +214,108 @@ public static class IconLoader
 
     static ImageSource? Load(string path, int size)
     {
+        // Shell 的大尺寸位图可能给低分辨率图标附加矩形边框。
+        // 先读取快捷方式指定的图标或目标程序资源，直接取得 HICON，保留其透明背景。
+        var resource = LoadResourceIcon(path, size);
+        if (resource != null) return resource;
+
         var iid = typeof(Native.IShellItemImageFactory).GUID;
         if (Native.SHCreateItemFromParsingName(path, IntPtr.Zero, ref iid, out Native.IShellItemImageFactory factory) != 0 || factory == null)
             return null;
-        try
-        {
-            var img = GetImage(factory, size);
-            // 没有高清图标的程序，系统会返回大画布中央一个小图标再加一圈边框；改取小尺寸，由界面放大
-            if (size > 64 && img is BitmapSource bmp && IsSmallIconOnCanvas(bmp)) img = GetImage(factory, 64) ?? img;
-            return img;
-        }
+        try { return GetImage(factory, size); }
         finally { Marshal.ReleaseComObject(factory); }
     }
 
-    /// <summary>识别系统生成的"边框 + 中央小图标"：最外侧有一圈连续的半透明细框，框内紧接着一圈全透明</summary>
-    static bool IsSmallIconOnCanvas(BitmapSource bmp)
+    /// <summary>提取文件或快捷方式的原始资源，无法获取时交由 Shell 的图标处理器加载</summary>
+    static ImageSource? LoadResourceIcon(string path, int size)
     {
-        int w = bmp.PixelWidth, stride = w * 4;
-        if (bmp.Format.BitsPerPixel != 32 || bmp.PixelHeight != w) return false;
-        var buf = new byte[stride * w];
-        bmp.CopyPixels(buf, stride, 0);
-
-        // 距边缘 d 像素的一圈上，透明度的最小 / 最大值
-        (byte Min, byte Max) Ring(int d)
+        if (!File.Exists(path)) return null;
+        try
         {
-            byte min = 255, max = 0;
-            void Check(int x, int y)
+            if (Path.GetExtension(path).Equals(".lnk", StringComparison.OrdinalIgnoreCase))
             {
-                byte a = buf[y * stride + x * 4 + 3];
-                if (a < min) min = a;
-                if (a > max) max = a;
+                var shortcutIcon = LoadShortcutIcon(path, size);
+                if (shortcutIcon != null) return shortcutIcon;
             }
-            int e = w - 1 - d;
-            for (int k = d; k <= e; k++) { Check(k, d); Check(k, e); Check(d, k); Check(e, k); }
-            return (min, max);
-        }
+            else if (IsIconResource(path))
+            {
+                var fileIcon = ExtractResourceIcon(path, 0, size);
+                if (fileIcon != null) return fileIcon;
+            }
 
-        bool frame = false;
-        for (int d = 0; d <= w / 32 && !frame; d++) frame = Ring(d) is { Min: > 0, Max: < 160 };
-        if (!frame) return false;
-        for (int d = w / 24; d <= w / 9; d++)
-            if (Ring(d).Max > 8) return false;
-        return true;
+            // “此电脑”等快捷方式的目标是 Shell 命名空间，GetPath 没有文件路径。
+            // 由 Shell 定位实际图标资源，也支持使用专用图标处理器的其他文件类型。
+            var info = new Native.SHFILEINFO();
+            const uint SHGFI_ICONLOCATION = 0x1000;
+            if (Native.SHGetFileInfo(path, 0, ref info, (uint)Marshal.SizeOf<Native.SHFILEINFO>(), SHGFI_ICONLOCATION) != IntPtr.Zero
+                && !string.IsNullOrWhiteSpace(info.szDisplayName))
+                return ExtractResourceIcon(info.szDisplayName, info.iIcon, size);
+        }
+        catch (COMException) { }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (ArgumentException) { }
+        return null;
+    }
+
+    /// <summary>优先使用快捷方式自定义图标，未设置时读取目标程序的默认图标</summary>
+    static ImageSource? LoadShortcutIcon(string path, int size)
+    {
+        var shellLinkType = Type.GetTypeFromCLSID(new Guid("00021401-0000-0000-C000-000000000046"), throwOnError: true)!;
+        object shellLink = Activator.CreateInstance(shellLinkType)!;
+        try
+        {
+            ((IPersistFile)shellLink).Load(path, 0);
+            var link = (Native.IShellLinkW)shellLink;
+            var buffer = new StringBuilder(32768);
+            if (link.GetIconLocation(buffer, buffer.Capacity, out int index) == 0 && buffer.Length > 0)
+            {
+                string iconPath = ResolveIconPath(buffer.ToString(), path);
+                var customIcon = ExtractResourceIcon(iconPath, index, size);
+                if (customIcon != null) return customIcon;
+            }
+
+            buffer.Clear();
+            const uint SLGP_RAWPATH = 0x4;
+            if (link.GetPath(buffer, buffer.Capacity, IntPtr.Zero, SLGP_RAWPATH) != 0 || buffer.Length == 0)
+                return null;
+            string target = ResolveIconPath(buffer.ToString(), path);
+            return IsIconResource(target) ? ExtractResourceIcon(target, 0, size) : null;
+        }
+        finally { Marshal.ReleaseComObject(shellLink); }
+    }
+
+    /// <summary>展开环境变量，并按快捷方式所在目录解析相对图标路径</summary>
+    static string ResolveIconPath(string resourcePath, string shortcutPath)
+    {
+        string expanded = Environment.ExpandEnvironmentVariables(resourcePath.Trim().Trim('"'));
+        return Path.IsPathFullyQualified(expanded)
+            ? expanded
+            : Path.GetFullPath(expanded, Path.GetDirectoryName(shortcutPath)!);
+    }
+
+    static bool IsIconResource(string path) => Path.GetExtension(path).ToLowerInvariant() is
+        ".exe" or ".dll" or ".ico" or ".icl" or ".cpl" or ".scr";
+
+    /// <summary>按指定尺寸提取原生 HICON，并在复制到 WPF 后释放所有原生句柄</summary>
+    static BitmapSource? ExtractResourceIcon(string path, int index, int size)
+    {
+        path = Environment.ExpandEnvironmentVariables(path);
+        if (!File.Exists(path)) return null;
+        // LOWORD 指定大图标尺寸，HIWORD 为小图标尺寸。这里只使用大图标。
+        int result = Native.SHDefExtractIcon(path, index, 0, out IntPtr largeIcon, out IntPtr smallIcon, (uint)size);
+        try
+        {
+            if (result != 0 || largeIcon == IntPtr.Zero) return null;
+            var image = Imaging.CreateBitmapSourceFromHIcon(largeIcon, Int32Rect.Empty, BitmapSizeOptions.FromEmptyOptions());
+            image.Freeze();
+            return image;
+        }
+        finally
+        {
+            if (largeIcon != IntPtr.Zero) Native.DestroyIcon(largeIcon);
+            if (smallIcon != IntPtr.Zero && smallIcon != largeIcon) Native.DestroyIcon(smallIcon);
+        }
     }
 
     static ImageSource? GetImage(Native.IShellItemImageFactory factory, int size)
