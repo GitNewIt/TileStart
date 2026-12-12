@@ -63,8 +63,13 @@ public class Tile : ObservableObject
     public string? Target { get => target; set => Set(ref target, value); }
     public string? Arguments { get => arguments; set => Set(ref arguments, value); }
 
+    /// <summary>程序启动的工作目录，空值表示使用程序所在目录。</summary>
+    public string? WorkingDirectory { get; set; }
+    /// <summary>当前磁贴单独编辑的快捷方式副本，避免影响同源磁贴。</summary>
+    public string? ShortcutPath { get; set; }
+
     /// <summary>应用磁贴实际启动和读取图标的路径，快捷方式优先使用独立副本。</summary>
-    [JsonIgnore] public string? LaunchTarget => PinnedShortcuts.Resolve(Target);
+    [JsonIgnore] public string? LaunchTarget => ShortcutPath ?? PinnedShortcuts.Resolve(Target);
 
     public TileSize Size
     {

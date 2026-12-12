@@ -2093,7 +2093,7 @@ public partial class StartWindow : Window
         {
             case TileKind.App:
                 HideStart();
-                Launcher.Launch(t.LaunchTarget, t.Arguments);
+                Launcher.Launch(t.LaunchTarget, t.Arguments, workingDirectory: t.WorkingDirectory);
                 break;
             case TileKind.Clock:
                 HideStart();
@@ -2631,7 +2631,7 @@ public partial class StartWindow : Window
 
         if (t.Kind == TileKind.App && !(t.Target?.StartsWith("shell:", StringComparison.OrdinalIgnoreCase) ?? true))
         {
-            menu.Items.Add(MI("以管理员身份运行", () => { HideStart(); Launcher.Launch(t.LaunchTarget, t.Arguments, admin: true); }, glyph: "\uE7EF"));
+            menu.Items.Add(MI("以管理员身份运行", () => { HideStart(); Launcher.Launch(t.LaunchTarget, t.Arguments, admin: true, workingDirectory: t.WorkingDirectory); }, glyph: "\uE7EF"));
             if (Launcher.IsFileSystemPath(t.LaunchTarget))
                 menu.Items.Add(MI("打开文件位置", () => { HideStart(); Launcher.OpenLocation(t.LaunchTarget); }, glyph: "\uE838"));
         }
@@ -2691,17 +2691,20 @@ public partial class StartWindow : Window
         }, glyph: "\uE8AC"));
 
         if (t.Kind == TileKind.App)
-            menu.Items.Add(MI("编辑目标…", () =>
+            menu.Items.Add(MI("启动设置…", () =>
             {
-                var target = WithDialog(() => InputDialog.Ask(this, "目标（路径 / 网址 / shell:AppsFolder\\AUMID）", t.Target ?? ""));
-                if (string.IsNullOrWhiteSpace(target)) return;
-                var args = WithDialog(() => InputDialog.Ask(this, "启动参数（可留空）", t.Arguments ?? ""));
-                t.Target = target.Trim();
-                PinnedShortcuts.Capture(t.Target, replace: true);
-                if (args != null) t.Arguments = string.IsNullOrWhiteSpace(args) ? null : args;
-                t.Icon = null;
-                LoadIcon(t);
-                ConfigStore.Save(cfg);
+                try
+                {
+                    if (!WithDialog(() => StartupSettingsDialog.Show(this, t, ThemeResources.IsLight(cfg)))) return;
+                    t.Icon = null;
+                    LoadIcon(t);
+                    ConfigStore.Save(cfg);
+                }
+                catch (Exception ex)
+                {
+                    App.Log(ex);
+                    MessageBox.Show(this, $"无法读取启动设置：{ex.Message}", "TileStart", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
             }, glyph: "\uE70F"));
 
         if (t.Kind == TileKind.Photos)

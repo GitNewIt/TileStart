@@ -107,7 +107,7 @@ public static class ThemeHelper
 
 public static class Launcher
 {
-    public static bool Launch(string? target, string? args = null, bool admin = false)
+    public static bool Launch(string? target, string? args = null, bool admin = false, string? workingDirectory = null)
     {
         if (string.IsNullOrWhiteSpace(target)) return false;
         try
@@ -122,7 +122,9 @@ public static class Launcher
             {
                 psi.FileName = target;
                 psi.Arguments = args ?? "";
-                psi.WorkingDirectory = File.Exists(target) ? Path.GetDirectoryName(target) ?? "" : "";
+                psi.WorkingDirectory = !string.IsNullOrWhiteSpace(workingDirectory)
+                    ? Environment.ExpandEnvironmentVariables(workingDirectory)
+                    : File.Exists(target) ? Path.GetDirectoryName(target) ?? "" : "";
             }
             if (admin) psi.Verb = "runas";
             Process.Start(psi);

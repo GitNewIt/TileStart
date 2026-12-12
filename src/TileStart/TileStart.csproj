@@ -11,7 +11,7 @@
     <RootNamespace>TileStart</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>app.ico</ApplicationIcon>
-    <Version>1.3.4</Version>
+    <Version>1.3.5</Version>
     <Authors>TileStart contributors</Authors>
     <Copyright>Copyright © 2026 TileStart contributors</Copyright>
     <NoWarn>$(NoWarn);WFO0003;WPF0001</NoWarn>

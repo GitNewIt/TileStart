@@ -242,7 +242,7 @@ internal static class Native
         [MarshalAs(UnmanagedType.Interface)] out IShellItem ppv);
 
     // IShellLinkW 必须保留完整的方法顺序，COM 通过虚表位置调用接口。
-    // 这里只读取快捷方式，避免 Resolve 触发搜索、网络访问或修改快捷方式。
+    // 图标读取和磁贴专用副本编辑共用此接口，不调用 Resolve，避免触发搜索或网络访问。
     [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     public interface IShellLinkW
     {
