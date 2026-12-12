@@ -71,7 +71,8 @@ public partial class StartWindow : Window
         DpiChanged += (_, _) => { UpdateCorners(); ApplyBackgroundImage(); };
         Deactivated += (_, _) =>
         {
-            if (CanAutoDismiss) HideStart();
+            // 焦点转到自己的所有者窗口（启动设置及其文件对话框）时不关闭，等前台窗口更新后再判断
+            if (CanAutoDismiss) Dispatcher.BeginInvoke(DismissIfForegroundOutside, DispatcherPriority.Input);
         };
 
         foreach (var g in cfg.Groups)
@@ -94,6 +95,46 @@ public partial class StartWindow : Window
     public void DismissByOutsideClick()
     {
         if (IsVisible && CanAutoDismiss) HideStart();
+    }
+
+    /// <summary>前台窗口既不是开始屏幕也不属于它的所有者链时自动关闭</summary>
+    void DismissIfForegroundOutside()
+    {
+        if (!IsVisible || !CanAutoDismiss) return;
+        var fg = Native.GetForegroundWindow();
+        if (fg == IntPtr.Zero || fg == Hwnd || Native.IsOwnedBy(fg, Hwnd)) return;
+        HideStart();
+    }
+
+    /// <summary>当前打开的启动设置窗口：关闭开始屏幕时隐藏保留，再次打开时还原</summary>
+    Window? startupDialog;
+
+    void OpenStartupSettings(Tile t)
+    {
+        startupDialog?.Close();
+        Window w = null!;
+        w = StartupSettingsDialog.Create(this, t, ThemeResources.IsLight(cfg), () =>
+        {
+            t.Icon = null;
+            LoadIcon(t);
+            ConfigStore.Save(cfg);
+        });
+        w.Deactivated += (_, _) => Dispatcher.BeginInvoke(DismissIfForegroundOutside, DispatcherPriority.Input);
+        w.Closed += (_, _) =>
+        {
+            if (startupDialog != w) return;
+            startupDialog = null;
+            if (IsVisible) Activate();
+        };
+        startupDialog = w;
+        w.Show();
+    }
+
+    void RestoreStartupDialog()
+    {
+        if (startupDialog is not { } w) return;
+        if (!w.IsVisible) w.Show();
+        w.Activate();
     }
 
     IntPtr Hwnd => new WindowInteropHelper(this).Handle;
@@ -135,6 +176,7 @@ public partial class StartWindow : Window
         {
             Place(rect);
             Activate();
+            RestoreStartupDialog();
             return;
         }
 
@@ -157,6 +199,7 @@ public partial class StartWindow : Window
         if (AppList.Items.Count > 0) AppList.ScrollIntoView(AppList.Items[0]);
         TileScroller.ScrollToTop();
         PlayShowAnimation(anchor.Monitor.Edge);
+        RestoreStartupDialog();
     }
 
     public void HideStart()
@@ -170,6 +213,7 @@ public partial class StartWindow : Window
         DragGhost.Visibility = Visibility.Collapsed;
         DragGhost.Source = null;
         if (listClock != null) ApplyListState(); // 动画中途隐藏：直接到终态
+        startupDialog?.Hide(); // 保留未保存的内容，下次打开开始屏幕时还原
         Hide();
         ConfigStore.Save(cfg);
         ScheduleIdleTrim();
@@ -2693,13 +2737,7 @@ public partial class StartWindow : Window
         if (t.Kind == TileKind.App)
             menu.Items.Add(MI("启动设置…", () =>
             {
-                try
-                {
-                    if (!WithDialog(() => StartupSettingsDialog.Show(this, t, ThemeResources.IsLight(cfg)))) return;
-                    t.Icon = null;
-                    LoadIcon(t);
-                    ConfigStore.Save(cfg);
-                }
+                try { OpenStartupSettings(t); }
                 catch (Exception ex)
                 {
                     App.Log(ex);

@@ -91,6 +91,19 @@ internal static class Native
 
     // ---------- 前台窗口 ----------
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    /// <summary>uCmd = 4 (GW_OWNER)：取得所有者窗口</summary>
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr hwnd, uint uCmd);
+
+    /// <summary>沿所有者链判断 window 是否由 owner 直接或间接持有（ShowInTaskbar=false 的 WPF 窗口另有隐藏所有者，不能用 GA_ROOTOWNER）</summary>
+    public static bool IsOwnedBy(IntPtr window, IntPtr owner)
+    {
+        for (int i = 0; window != IntPtr.Zero && i < 16; i++)
+        {
+            window = GetWindow(window, 4);
+            if (window == owner) return true;
+        }
+        return false;
+    }
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
     [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();

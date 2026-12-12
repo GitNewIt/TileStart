@@ -4,10 +4,11 @@ using System.Windows.Input;
 
 namespace TileStart;
 
-/// <summary>集中编辑程序路径、启动参数及工作目录，保存成功后才关闭窗口。</summary>
+/// <summary>集中编辑程序路径、启动参数及工作目录，保存成功后才关闭窗口。
+/// 非模态窗口，由开始屏幕持有并跟随其显示 / 隐藏。</summary>
 public static class StartupSettingsDialog
 {
-    public static bool Show(Window owner, Tile tile, bool light)
+    public static Window Create(Window owner, Tile tile, bool light, Action saved)
     {
         var initial = TileStartup.Read(tile);
         var target = new TextBox { Text = initial.Target, Padding = new Thickness(6), MinWidth = 0 };
@@ -32,7 +33,8 @@ public static class StartupSettingsDialog
         {
             Title = "启动设置", Content = panel, Width = 580, SizeToContent = SizeToContent.Height,
             ResizeMode = ResizeMode.NoResize, WindowStartupLocation = WindowStartupLocation.CenterOwner,
-            ShowInTaskbar = false, Topmost = true, Owner = owner,
+            // 不设 Topmost：作为开始屏幕的所有者窗口已始终位于其上方，并随其隐藏
+            ShowInTaskbar = false, Owner = owner,
         };
 #pragma warning disable WPF0001
         window.ThemeMode = light ? ThemeMode.Light : ThemeMode.Dark;
@@ -64,12 +66,14 @@ public static class StartupSettingsDialog
             try
             {
                 TileStartup.Apply(tile, new(target.Text, arguments.Text, directory.Text));
-                window.DialogResult = true;
+                saved();
+                window.Close();
             }
             catch (Exception ex) { ShowError(ex); }
         };
+        cancel.Click += (_, _) => window.Close(); // 非模态窗口中 IsCancel 不会自动关闭
         window.ContentRendered += (_, _) => { arguments.Focus(); arguments.SelectAll(); Keyboard.Focus(arguments); };
-        return window.ShowDialog() == true;
+        return window;
 
         void ShowError(Exception ex)
         {
