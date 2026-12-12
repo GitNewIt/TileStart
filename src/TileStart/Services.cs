@@ -519,6 +519,7 @@ public sealed class LiveTileService
 /// </summary>
 public sealed class WinKeyHook : IDisposable
 {
+    static readonly IntPtr SelfInjectTag = new(0x5453_4B48); // "TSKH"：仅过滤本程序自身 SendInput，兼容远程桌面注入的 Win 键
     LowLevelHook? hook;
     bool winDown, otherPressed;
 
@@ -533,7 +534,7 @@ public sealed class WinKeyHook : IDisposable
     bool OnKey(IntPtr wParam, IntPtr lParam)
     {
         var k = Marshal.PtrToStructure<Native.KBDLLHOOKSTRUCT>(lParam);
-        if ((k.flags & Native.LLKHF_INJECTED) != 0) return false;
+        if (k.dwExtraInfo == SelfInjectTag) return false;
 
         int msg = (int)wParam;
         bool down = msg is Native.WM_KEYDOWN or Native.WM_SYSKEYDOWN;
@@ -556,9 +557,9 @@ public sealed class WinKeyHook : IDisposable
                     // 系统看到 "Win 期间按过别的键"，于是不会弹出自带开始菜单。
                     var inputs = new[]
                     {
-                        Native.Key(Native.VK_MASK, false),
-                        Native.Key(Native.VK_MASK, true),
-                        Native.Key((ushort)k.vkCode, true, true),
+                        Native.Key(Native.VK_MASK, false, extraInfo: SelfInjectTag),
+                        Native.Key(Native.VK_MASK, true, extraInfo: SelfInjectTag),
+                        Native.Key((ushort)k.vkCode, true, true, extraInfo: SelfInjectTag),
                     };
                     Native.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Native.INPUT>());
                     WinTapped?.Invoke();

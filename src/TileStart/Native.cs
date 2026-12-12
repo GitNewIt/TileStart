@@ -11,7 +11,6 @@ internal static class Native
     public const int WM_HOTKEY = 0x0312;
     public const int VK_LWIN = 0x5B, VK_RWIN = 0x5C, VK_SPACE = 0x20;
     public const int VK_MASK = 0xE8; // 未分配的虚拟键，用来"打断" Win 键单击
-    public const uint LLKHF_INJECTED = 0x10;
     public const uint KEYEVENTF_EXTENDEDKEY = 0x1, KEYEVENTF_KEYUP = 0x2;
     public const uint INPUT_KEYBOARD = 1;
     public const uint MOD_ALT = 0x1, MOD_CONTROL = 0x2, MOD_NOREPEAT = 0x4000;
@@ -70,7 +69,7 @@ internal static class Native
     [DllImport("user32.dll", SetLastError = true)]
     public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
-    public static INPUT Key(ushort vk, bool up, bool extended = false) => new()
+    public static INPUT Key(ushort vk, bool up, bool extended = false, IntPtr extraInfo = default) => new()
     {
         type = INPUT_KEYBOARD,
         u = new InputUnion
@@ -78,7 +77,8 @@ internal static class Native
             ki = new KEYBDINPUT
             {
                 wVk = vk,
-                dwFlags = (up ? KEYEVENTF_KEYUP : 0) | (extended ? KEYEVENTF_EXTENDEDKEY : 0)
+                dwFlags = (up ? KEYEVENTF_KEYUP : 0) | (extended ? KEYEVENTF_EXTENDEDKEY : 0),
+                dwExtraInfo = extraInfo
             }
         }
     };

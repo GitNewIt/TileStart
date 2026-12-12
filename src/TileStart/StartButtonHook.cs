@@ -14,7 +14,6 @@ public sealed class StartButtonHook : IDisposable
 {
     const int WH_MOUSE_LL = 14;
     const int WM_LBUTTONDOWN = 0x0201, WM_LBUTTONUP = 0x0202, WM_RBUTTONDOWN = 0x0204, WM_MBUTTONDOWN = 0x0207;
-    const uint LLMHF_INJECTED = 0x1;
     const int VK_SHIFT = 0x10;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -71,14 +70,13 @@ public sealed class StartButtonHook : IDisposable
 
     void OnDisplaySettingsChanged(object? sender, EventArgs e) => wake.Set();
 
-    /// <summary>返回 true 表示吞掉这次鼠标输入</summary>
+    /// <summary>返回 true 表示吞掉这次鼠标输入。不过滤 LLMHF_INJECTED：本程序不注入鼠标事件，保留注入事件以兼容远程桌面控制</summary>
     bool OnMouse(IntPtr wParam, IntPtr lParam)
     {
         int msg = (int)wParam;
         if (msg == WM_LBUTTONDOWN)
         {
             var m = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
-            if ((m.flags & LLMHF_INJECTED) != 0) return false;
             if (Enabled && HitStart(m.pt.x, m.pt.y) is { } hit
                 && (GetAsyncKeyState(VK_SHIFT) & 0x8000) == 0
                 && !SystemStartMenu.IsOpen())
@@ -97,8 +95,7 @@ public sealed class StartButtonHook : IDisposable
         else if (msg is WM_RBUTTONDOWN or WM_MBUTTONDOWN)
         {
             var m = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
-            if ((m.flags & LLMHF_INJECTED) == 0)
-                GlobalMouseDown?.Invoke(m.pt.x, m.pt.y);
+            GlobalMouseDown?.Invoke(m.pt.x, m.pt.y);
         }
         return false;
     }
