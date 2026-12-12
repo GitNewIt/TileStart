@@ -2093,7 +2093,7 @@ public partial class StartWindow : Window
         {
             case TileKind.App:
                 HideStart();
-                Launcher.Launch(t.Target, t.Arguments);
+                Launcher.Launch(t.LaunchTarget, t.Arguments);
                 break;
             case TileKind.Clock:
                 HideStart();
@@ -2613,7 +2613,7 @@ public partial class StartWindow : Window
         if (t.Icon != null && t.IconPixels == px) return;
         t.IconPixels = px;
         // 连续调整尺寸时，较早请求的结果可能后到，尺寸不符则丢弃
-        IconLoader.Request(t.Target, px, img => { if (t.IconPixels == px) t.Icon = img; }, persistent: true);
+        IconLoader.Request(t.LaunchTarget, px, img => { if (t.IconPixels == px) t.Icon = img; }, persistent: true);
     }
 
     // ===================== 右键菜单 =====================
@@ -2631,9 +2631,9 @@ public partial class StartWindow : Window
 
         if (t.Kind == TileKind.App && !(t.Target?.StartsWith("shell:", StringComparison.OrdinalIgnoreCase) ?? true))
         {
-            menu.Items.Add(MI("以管理员身份运行", () => { HideStart(); Launcher.Launch(t.Target, t.Arguments, admin: true); }, glyph: "\uE7EF"));
-            if (Launcher.IsFileSystemPath(t.Target))
-                menu.Items.Add(MI("打开文件位置", () => { HideStart(); Launcher.OpenLocation(t.Target); }, glyph: "\uE838"));
+            menu.Items.Add(MI("以管理员身份运行", () => { HideStart(); Launcher.Launch(t.LaunchTarget, t.Arguments, admin: true); }, glyph: "\uE7EF"));
+            if (Launcher.IsFileSystemPath(t.LaunchTarget))
+                menu.Items.Add(MI("打开文件位置", () => { HideStart(); Launcher.OpenLocation(t.LaunchTarget); }, glyph: "\uE838"));
         }
         menu.Items.Add(new Separator());
 
@@ -2697,6 +2697,7 @@ public partial class StartWindow : Window
                 if (string.IsNullOrWhiteSpace(target)) return;
                 var args = WithDialog(() => InputDialog.Ask(this, "启动参数（可留空）", t.Arguments ?? ""));
                 t.Target = target.Trim();
+                PinnedShortcuts.Capture(t.Target, replace: true);
                 if (args != null) t.Arguments = string.IsNullOrWhiteSpace(args) ? null : args;
                 t.Icon = null;
                 LoadIcon(t);

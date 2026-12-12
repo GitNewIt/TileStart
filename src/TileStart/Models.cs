@@ -63,6 +63,9 @@ public class Tile : ObservableObject
     public string? Target { get => target; set => Set(ref target, value); }
     public string? Arguments { get => arguments; set => Set(ref arguments, value); }
 
+    /// <summary>应用磁贴实际启动和读取图标的路径，快捷方式优先使用独立副本。</summary>
+    [JsonIgnore] public string? LaunchTarget => PinnedShortcuts.Resolve(Target);
+
     public TileSize Size
     {
         get => size;
@@ -174,8 +177,11 @@ public class Tile : ObservableObject
     /// <summary>全局标题开关改变后刷新</summary>
     public void RefreshTitle() => Raise(nameof(TitleVisibility));
 
-    public static Tile CreateApp(string title, string target, TileSize size = TileSize.Medium) =>
-        new() { Kind = TileKind.App, Title = title, Target = target, Size = size };
+    public static Tile CreateApp(string title, string target, TileSize size = TileSize.Medium)
+    {
+        PinnedShortcuts.Capture(target, replace: true);
+        return new() { Kind = TileKind.App, Title = title, Target = target, Size = size };
+    }
 
     public static Tile CreateLive(TileKind kind)
     {
@@ -317,6 +323,7 @@ public static class ConfigStore
                         if (string.Equals(cfg.BackgroundColor, "#1E1E1E", StringComparison.OrdinalIgnoreCase)) cfg.BackgroundColor = null;
                         cfg.Version = 2;
                     }
+                    PinnedShortcuts.CaptureAll(cfg);
                     return cfg;
                 }
             }
@@ -333,6 +340,7 @@ public static class ConfigStore
     {
         try
         {
+            PinnedShortcuts.CaptureAll(cfg);
             Directory.CreateDirectory(Dir);
             var tmp = FilePath + ".tmp";
             File.WriteAllText(tmp, JsonSerializer.Serialize(cfg, Options));
