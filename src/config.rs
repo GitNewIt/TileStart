@@ -130,23 +130,15 @@ impl TileMetrics {
         (base * self.scale()).round()
     }
 
-    /// 磁贴当前显示尺寸应向 Shell 请求的图标像素大小（对齐 C# IconPixelsFor）
-    pub fn icon_request_pixels(self, size: TileSize, is_fill: bool) -> i32 {
+    /// 磁贴当前显示尺寸应向图标管线请求的目标物理像素大小（1:1 对齐屏幕物理像素，避免 D3D11 无 Mipmap 降采样锯齿）
+    pub fn icon_request_pixels(self, size: TileSize, is_fill: bool, scale_factor: f32) -> i32 {
         let dip = if is_fill {
             (self.tile_height(size) - 2.0 * self.fill_padding(size)).max(24.0)
         } else {
             self.icon_size(size)
         };
-        let want = dip * if size == TileSize::Large { 1.33 } else { 2.0 };
-        if want <= 64.0 {
-            64
-        } else if want <= 96.0 {
-            96
-        } else if want <= 128.0 {
-            128
-        } else {
-            256
-        }
+        let scale = scale_factor.clamp(1.0, 4.0);
+        (dip * scale).round().clamp(24.0, 256.0) as i32
     }
 
     /// 磁贴内图标尺寸（与 C# 保持一致：小 26 / 中宽 32 / 大 96，按比例缩放）

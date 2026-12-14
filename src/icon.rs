@@ -78,12 +78,6 @@ impl IconCache {
         if let Some(entry) = self.cache.read().get(&key) {
             return entry.clone();
         }
-        // 小尺寸列表图标直接复用磁贴已加载的高清图标，零延迟且省内存
-        if size <= 64 {
-            if let Some(existing) = self.by_target.read().get(&target_key) {
-                return Some(Arc::clone(existing));
-            }
-        }
         let mut pend = self.pending.write();
         if pend.insert(key) {
             let tx = if high_priority { &self.hi_tx } else { &self.lo_tx };
@@ -91,6 +85,7 @@ impl IconCache {
         } else if high_priority {
             let _ = self.hi_tx.send((target.to_string(), size));
         }
+        // 加载期间先复用同目标其他尺寸作为临时占位，避免闪烁；加载完成后会立即替换为当前精确物理像素版本
         self.by_target.read().get(&target_key).cloned()
     }
 
@@ -171,9 +166,10 @@ fn worker_loop(
 }
 
 fn load_icon_render_image(path: &str, size: i32) -> Option<Arc<RenderImage>> {
+    let target_px = size.clamp(16, 256);
     // 自定义图片/ICO 文件优先使用 image 直接无损解码并等比缩放，避免 Shell 缩略图加边框或模糊
     if is_direct_image_ext(path) {
-        if let Some(ri) = load_direct_image_icon(path, size.clamp(16, 256) as u32) {
+        if let Some(ri) = load_direct_image_icon(path, target_px as u32) {
             return Some(ri);
         }
     }
@@ -181,22 +177,89 @@ fn load_icon_render_image(path: &str, size: i32) -> Option<Arc<RenderImage>> {
     unsafe {
         let factory: IShellItemImageFactory =
             SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
-        let (mut buf, mut bw, mut bh) = fetch_bgra(&factory, size)?;
-        // 没有高清图标的程序，系统会返回大画布中央一个小图标再加一圈边框；改取 64px 由界面放大
-        if size > 64 && is_small_icon_on_canvas(&buf, bw, bh) {
-            if let Some((small_buf, sw, sh)) = fetch_bgra(&factory, 64) {
+        // 统一优先提取 256px（小图标会自动逐级回退到 64/48/32/16 无框原生图），
+        // 再在 CPU 端按预乘 Alpha + Lanczos3/CatmullRom 精确重采样到 1:1 物理像素，
+        // 彻底避免 GPUI D3D11 无 Mipmap 双线性降采样造成的锯齿感。
+        let fetch_size = if target_px <= 48 { 128 } else { 256 };
+        let (mut buf, mut bw, mut bh) = fetch_bgra(&factory, fetch_size)?;
+        // 没有高清图标的程序，系统会在大画布中央放一个小图标再加一圈矩形边框；
+        // 逐级回退到更小的标准原生档位（64 -> 48 -> 32 -> 16），直到拿到无外框的原始图标。
+        for &fallback in &[64, 48, 32, 16] {
+            if fallback >= bw {
+                continue;
+            }
+            if !is_small_icon_on_canvas(&buf, bw, bh) {
+                break;
+            }
+            if let Some((small_buf, sw, sh)) = fetch_bgra(&factory, fallback) {
                 buf = small_buf;
                 bw = sw;
                 bh = sh;
+            } else {
+                break;
             }
         }
         // GPUI 0.3 DirectX11 图集以 padding=0 紧凑打包并双线性采样，满铺边缘的邻居图标会渗漏 1px 细线；
-        // 给每张图标无损包裹 2px 全透明隔离边，彻底消除任意相邻图标之间的纹理渗漏。
-        let (padded, pw, ph) = pad_bgra_transparent(buf, bw, bh, 2);
+        // 将图标主体高质量重采样到 `(target_px - 4)` 后再包裹 2px 透明隔离边，使最终贴图严格 1:1 对齐物理像素。
+        let pad = 2i32;
+        let inner = (target_px - pad * 2).max(12);
+        let (resized, rw, rh) = resize_bgra_premul(buf, bw, bh, inner, inner)?;
+        let (padded, pw, ph) = pad_bgra_transparent(resized, rw, rh, pad);
         let rgba = RgbaImage::from_raw(pw as u32, ph as u32, padded)?;
         let frame = Frame::new(rgba);
         Some(Arc::new(RenderImage::new(smallvec![frame])))
     }
+}
+
+/// 在预乘 Alpha 空间对 32bpp BGRA 位图进行高质量重采样（缩小用 Lanczos3、放大用 CatmullRom），
+/// 再反预乘回直通 Alpha，兼顾锐利抗锯齿且不产生半透明暗环。
+fn resize_bgra_premul(
+    mut buf: Vec<u8>,
+    w: i32,
+    h: i32,
+    dst_w: i32,
+    dst_h: i32,
+) -> Option<(Vec<u8>, i32, i32)> {
+    if w <= 0 || h <= 0 || dst_w <= 0 || dst_h <= 0 {
+        return None;
+    }
+    if w == dst_w && h == dst_h {
+        return Some((buf, w, h));
+    }
+    // 1. 转预乘 Alpha（通道顺序 BGRA 与 RGBA 线性插值完全对称，无需额外交换通道）
+    for px in buf.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            px[0] = ((px[0] as u32 * a + 127) / 255) as u8;
+            px[1] = ((px[1] as u32 * a + 127) / 255) as u8;
+            px[2] = ((px[2] as u32 * a + 127) / 255) as u8;
+        }
+    }
+    let img = RgbaImage::from_raw(w as u32, h as u32, buf)?;
+    let filter = if dst_w < w || dst_h < h {
+        image::imageops::FilterType::Lanczos3
+    } else {
+        image::imageops::FilterType::CatmullRom
+    };
+    let mut out = image::imageops::resize(&img, dst_w as u32, dst_h as u32, filter).into_raw();
+    // 2. 反预乘回直通 Alpha（GPUI D3D11 polychrome_sprite 使用直通 Alpha 混合）
+    for px in out.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            px[0] = ((px[0] as u32 * 255 + a / 2) / a).min(255) as u8;
+            px[1] = ((px[1] as u32 * 255 + a / 2) / a).min(255) as u8;
+            px[2] = ((px[2] as u32 * 255 + a / 2) / a).min(255) as u8;
+        }
+    }
+    Some((out, dst_w, dst_h))
 }
 
 fn is_direct_image_ext(path: &str) -> bool {
@@ -231,11 +294,57 @@ fn load_direct_image_icon(path: &str, size: u32) -> Option<Arc<RenderImage>> {
     for px in bgra.chunks_exact_mut(4) {
         px.swap(0, 2);
     }
+    // 外扩贴图边缘 RGB 到四周透明保护边（保持 Alpha=0），避免 D3D11 直通 Alpha 双线性采样产生暗灰边
+    bleed_transparent_border_bgra(
+        &mut bgra,
+        size as usize,
+        size as usize,
+        ox as usize,
+        oy as usize,
+        rw as usize,
+        rh as usize,
+    );
     let buf = RgbaImage::from_raw(size, size, bgra)?;
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(buf)])))
 }
 
-/// 在 32bpp BGRA 位图四周无损添加 `pad` 像素的全透明隔离带（不重采样原图像素）
+/// 将内容区域 `[ox..ox+cw, oy..oy+ch]` 最外圈不透明像素的 RGB 外扩到画布其余透明保护区（保持 Alpha=0）
+fn bleed_transparent_border_bgra(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    ox: usize,
+    oy: usize,
+    cw: usize,
+    ch: usize,
+) {
+    if cw == 0 || ch == 0 || ox + cw > w || oy + ch > h {
+        return;
+    }
+    let stride = w * 4;
+    let x_end = ox + cw - 1;
+    let y_end = oy + ch - 1;
+    for y in 0..h {
+        let in_y = y >= oy && y <= y_end;
+        let sy = y.clamp(oy, y_end);
+        for x in 0..w {
+            if in_y && x >= ox && x <= x_end {
+                continue;
+            }
+            let sx = x.clamp(ox, x_end);
+            let s = sy * stride + sx * 4;
+            if buf[s + 3] > 0 {
+                let d = y * stride + x * 4;
+                buf[d] = buf[s];
+                buf[d + 1] = buf[s + 1];
+                buf[d + 2] = buf[s + 2];
+                buf[d + 3] = 0;
+            }
+        }
+    }
+}
+
+/// 在 32bpp BGRA 位图四周无损添加 `pad` 像素的全透明隔离带（不重采样原图像素，并外扩边缘 RGB 以避免双线性采样灰边）
 fn pad_bgra_transparent(buf: Vec<u8>, w: i32, h: i32, pad: i32) -> (Vec<u8>, i32, i32) {
     if w <= 0 || h <= 0 || pad <= 0 {
         return (buf, w, h);
@@ -253,6 +362,7 @@ fn pad_bgra_transparent(buf: Vec<u8>, w: i32, h: i32, pad: i32) -> (Vec<u8>, i32
         let d = (y + pu) * dst_stride + pu * 4;
         out[d..d + src_stride].copy_from_slice(&buf[s..s + src_stride]);
     }
+    bleed_transparent_border_bgra(&mut out, nw, nh, pu, pu, wu, hu);
     (out, nw as i32, nh as i32)
 }
 
@@ -276,7 +386,7 @@ unsafe fn fetch_bgra(factory: &IShellItemImageFactory, size: i32) -> Option<(Vec
 
 /// 识别系统生成的“细边框 + 中央小图标”画布（移植自 C# IconLoader.IsSmallIconOnCanvas）
 fn is_small_icon_on_canvas(buf: &[u8], w: i32, h: i32) -> bool {
-    if w <= 0 || w != h {
+    if w < 32 || w != h {
         return false;
     }
     let w = w as usize;
@@ -386,19 +496,73 @@ mod tests {
 
     #[test]
     fn test_pad_bgra_transparent_isolates_edges() {
-        // 4x4 满铺不透明像素，四周加 2px 后变为 8x8，最外 2 圈必须全为 0 且中心原样保留
-        let src = vec![0xAAu8; 4 * 4 * 4];
+        // 4x4 满铺白色不透明像素，四周加 2px 后变为 8x8：
+        // 最外 2 圈必须全透明（A=0）且外扩边缘 RGB（避免 D3D11 双线性采样混合出暗灰边），中心原样保留
+        let mut src = vec![0xFFu8; 4 * 4 * 4];
+        // 左上角改为全透明，验证透明边缘不会误填颜色
+        src[0..4].copy_from_slice(&[0, 0, 0, 0]);
         let (out, nw, nh) = pad_bgra_transparent(src, 4, 4, 2);
         assert_eq!((nw, nh), (8, 8));
         for y in 0..8usize {
             for x in 0..8usize {
                 let idx = (y * 8 + x) * 4;
                 let px = &out[idx..idx + 4];
-                if (2..6).contains(&x) && (2..6).contains(&y) {
-                    assert_eq!(px, &[0xAA, 0xAA, 0xAA, 0xAA]);
-                } else {
+                if x == 2 && y == 2 {
                     assert_eq!(px, &[0, 0, 0, 0]);
+                } else if (2..6).contains(&x) && (2..6).contains(&y) {
+                    assert_eq!(px, &[0xFF, 0xFF, 0xFF, 0xFF]);
+                } else if x <= 2 && y <= 2 {
+                    // 紧邻透明左上角的外扩区保持全 0
+                    assert_eq!(px, &[0, 0, 0, 0]);
+                } else {
+                    // 其余保护边外扩边缘白色且 Alpha=0
+                    assert_eq!(px, &[0xFF, 0xFF, 0xFF, 0]);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_is_small_icon_on_canvas_detects_64px_framed_icon() {
+        // 模拟 Windows Shell 为 48x48 老图标生成的 64x64 带框画布：d=0..1 半透明边框，d=2..7 全透明，中间 48x48 不透明
+        let w = 64usize;
+        let mut framed = vec![0u8; w * w * 4];
+        for y in 0..w {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                let d = x.min(y).min(w - 1 - x).min(w - 1 - y);
+                if d == 0 {
+                    framed[idx..idx + 4].copy_from_slice(&[160, 160, 160, 48]);
+                } else if d == 1 {
+                    framed[idx..idx + 4].copy_from_slice(&[255, 255, 255, 10]);
+                } else if d >= 8 {
+                    framed[idx..idx + 4].copy_from_slice(&[200, 100, 50, 255]);
+                }
+            }
+        }
+        assert!(is_small_icon_on_canvas(&framed, 64, 64));
+
+        // 48x48 原生满铺无框图标不应误判
+        let clean = vec![0xFFu8; 48 * 48 * 4];
+        assert!(!is_small_icon_on_canvas(&clean, 48, 48));
+    }
+
+    #[test]
+    fn test_resize_bgra_premul_preserves_white_edge_without_dark_fringe() {
+        // 上半部纯白不透明、下半部黑色全透明，缩小后半透明过渡行反预乘后 RGB 仍应接近纯白（不发灰）
+        let w = 16usize;
+        let mut src = vec![0u8; w * w * 4];
+        for y in 0..8 {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                src[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        let (out, ow, oh) = resize_bgra_premul(src, 16, 16, 8, 8).expect("resize ok");
+        assert_eq!((ow, oh), (8, 8));
+        for px in out.chunks_exact(4) {
+            if px[3] > 20 {
+                assert!(px[0] >= 240 && px[1] >= 240 && px[2] >= 240, "unexpected dark fringe: {px:?}");
             }
         }
     }

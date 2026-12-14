@@ -2742,9 +2742,12 @@ impl StartView {
                     expanded,
                 } => {
                     let fname = name.clone();
+                    let list_icon_px =
+                        (26.0 * self.last_scale_factor.clamp(1.0, 4.0)).round().clamp(24.0, 128.0)
+                            as i32;
                     let folder_icon_img = target
                         .as_deref()
-                        .and_then(|p| self.icons.get_or_request(p, 64, false));
+                        .and_then(|p| self.icons.get_or_request(p, list_icon_px, false));
                     // 图标外框固定 28×28 居中承载 26×26 图标，确保文件夹与应用文字左侧严格对齐
                     let folder_icon_el: AnyElement = if let Some(ri) = folder_icon_img {
                         div()
@@ -2812,7 +2815,10 @@ impl StartView {
                     indented,
                     pinned,
                 } => {
-                    let icon_img = self.icons.get_or_request(&target, 64, is_searching);
+                    let list_icon_px =
+                        (26.0 * self.last_scale_factor.clamp(1.0, 4.0)).round().clamp(24.0, 128.0)
+                            as i32;
+                    let icon_img = self.icons.get_or_request(&target, list_icon_px, is_searching);
                     let is_selected = is_searching && idx == self.selected_search_idx;
                     let drag_name = name.clone();
                     let drag_target = target.clone();
@@ -3489,7 +3495,7 @@ impl StartView {
                     }
 
                     _ => {
-                        let req_px = metrics.icon_request_pixels(tile.size, t.is_fill_layout);
+                        let req_px = metrics.icon_request_pixels(tile.size, t.is_fill_layout, self.last_scale_factor);
                         let icon_source = tile
                             .custom_icon
                             .as_deref()
@@ -3743,11 +3749,14 @@ impl StartView {
 
                 if d.is_new {
                     // 从应用列表拖入：64×64 圆角玻璃底板 + 44×44 高清图标；已固定应用叠加「已固定」角标
+                    let drag_icon_px =
+                        (44.0 * self.last_scale_factor.clamp(1.0, 4.0)).round().clamp(32.0, 192.0)
+                            as i32;
                     let icon_img = d
                         .ghost_tile
                         .target
                         .as_deref()
-                        .and_then(|p| self.icons.get_or_request(p, 96, true));
+                        .and_then(|p| self.icons.get_or_request(p, drag_icon_px, true));
                     let left = cx - 44.0;
                     let top = cy - 32.0;
 
@@ -3809,7 +3818,7 @@ impl StartView {
                 if self.cfg.tile_style == "Transparent" && tile.color.is_none() {
                     bg = t.menu_bg;
                 }
-                let req_px = metrics.icon_request_pixels(tile.size, t.is_fill_layout);
+                let req_px = metrics.icon_request_pixels(tile.size, t.is_fill_layout, self.last_scale_factor);
                 let icon_source = tile
                     .custom_icon
                     .as_deref()
@@ -3899,7 +3908,7 @@ impl StartView {
                 for pt in &tl.tiles {
                     let tile = &d.ghost_group.tiles[pt.tile_index];
                     let (tile_bg, tile_fg) = t.tile_colors(&self.cfg, tile.color.as_deref());
-                    let req_px = metrics.icon_request_pixels(tile.size, t.is_fill_layout);
+                    let req_px = metrics.icon_request_pixels(tile.size, t.is_fill_layout, self.last_scale_factor);
                     let icon_source = tile
                         .custom_icon
                         .as_deref()
@@ -4882,8 +4891,11 @@ impl StartView {
                 } else {
                     None
                 };
+                let preview_px =
+                    (48.0 * self.last_scale_factor.clamp(1.0, 4.0)).round().clamp(32.0, 192.0)
+                        as i32;
                 let preview_img =
-                    preview_src.and_then(|p| self.icons.get_or_request(p, 64, true));
+                    preview_src.and_then(|p| self.icons.get_or_request(p, preview_px, true));
                 let has_custom_icon = !cur_icon_txt.is_empty();
 
                 div()
