@@ -1,0 +1,6078 @@
+//! TileStart 主视图（开始屏幕三栏界面 + 全部交互与动态磁贴）
+//!
+//! 布局结构：
+//! - 左侧 48px 功能栏（展开/收起列表、用户文件夹、文档、图片、系统设置、电源菜单）
+//! - 中间 250px 应用列表（IME 搜索框、拼音首字母排序与搜索、可展开文件夹、字母快速跳转面板）
+//! - 右侧自适应磁贴画布（多栏分组、4 种尺寸、时钟/日历/系统监视/照片动态磁贴、
+//!   磁贴与分组拖拽换位、外部文件拖入固定、右键菜单、居中内联弹窗、撤销提示条、边缘拖拽缩放）
+
+use crate::catalog::{AppNode, AppNodeKind, CatalogResult, matches_query, scan_catalog};
+use crate::config::{AppConfig, ConfigStore, Tile, TileGroup, TileKind, TileMetrics, TileSize};
+use crate::icon::IconCache;
+use crate::layout::{
+    append_tiles_after_last_row, compact_empty_rows, layout_group_tiles, layout_groups_canvas, lift_groups_after_change,
+    lift_groups_below_shrunk, normalize_group_widths,
+};
+use crate::live::{LiveTileManager, weekday_zh};
+use crate::ui::drag::{
+    ActiveDrag, PendingDrag, finish_drag, start_drag, tick_drag_timers, update_drag,
+};
+use crate::ui::search_input::{SearchInput, SearchInputEvent};
+use crate::ui::theme::ThemePalette;
+use crate::updater::Updater;
+use crate::win32::{ModalPickField, SystemEvent};
+use crate::win32::hook::{self, button_on_monitor};
+use crate::win32::monitors::{Rect32, ShowAnchor, at_cursor, compute_window_rect, from_handle, handle_from_rect, primary};
+use crate::win32::shell::{
+    cursor_pos, documents_dir, is_lbutton_down, is_point_in_own_process, launch,
+    launch_with_options, move_to_recycle_bin, open_location, pick_file_async, pick_folder_async,
+    pictures_dir, power_lock, power_restart, power_shutdown, power_sign_out, power_sleep,
+    update_hotkey, update_tray_visible, user_profile_dir,
+};
+use crate::win32::window_fx;
+use chrono::Datelike;
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use gpui::{
+    Anchor, AnyElement, AnyView, App, Bounds, Context, CursorStyle, Div, Entity, ExternalPaths, FocusHandle,
+    Focusable, ImageSource, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, img,
+    anchored, linear_color_stop, linear_gradient, point, prelude::*, px, relative, rgba, size,
+};
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::HWND;
+
+const RAIL_WIDTH: f32 = 48.0;
+/// 左侧应用列表宽度（对齐 C# 原版 290px）
+const APP_LIST_WIDTH: f32 = 290.0;
+const MIN_WIN_WIDTH: f64 = 420.0;
+const MIN_WIN_HEIGHT: f64 = 380.0;
+
+/// 经典 Win10/11 磁贴色板（与 C# 版一致）
+pub const TILE_COLOR_SWATCHES: &[(&str, &str)] = &[
+    ("天蓝", "#0078D7"),
+    ("青绿", "#008272"),
+    ("翠绿", "#107C10"),
+    ("琥珀", "#D83B01"),
+    ("绯红", "#E81123"),
+    ("玫红", "#C30052"),
+    ("紫罗兰", "#881798"),
+    ("靛蓝", "#5C2D91"),
+    ("深蓝", "#004E8C"),
+    ("松绿", "#0063B1"),
+    ("石板灰", "#4C4A48"),
+    ("炭黑", "#2B2B2B"),
+];
+
+/// 使用 Windows 11 原生 `Segoe Fluent Icons`（回退 `Segoe MDL2 Assets`）渲染线性图标
+pub fn fluent_icon(glyph: &'static str, size: f32, color: gpui::Rgba) -> Div {
+    div()
+        .font_family("Segoe Fluent Icons")
+        .text_size(px(size))
+        .line_height(px(size))
+        .text_color(color)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(glyph)
+}
+
+/// 原生风格工具提示视图
+struct TipView {
+    text: SharedString,
+    bg: gpui::Rgba,
+    border: gpui::Rgba,
+    fg: gpui::Rgba,
+    radius: f32,
+}
+
+impl Render for TipView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(self.radius))
+            .bg(self.bg)
+            .border_1()
+            .border_color(self.border)
+            .shadow_md()
+            .text_size(px(12.0))
+            .text_color(self.fg)
+            .child(self.text.clone())
+    }
+}
+
+fn build_tooltip(
+    text: impl Into<SharedString>,
+    t: ThemePalette,
+) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    let text = text.into();
+    move |_window, cx| {
+        cx.new(|_| TipView {
+            text: text.clone(),
+            bg: t.menu_bg,
+            border: t.menu_border,
+            fg: t.fg,
+            radius: if t.win11_round { 6.0 } else { 0.0 },
+        })
+        .into()
+    }
+}
+
+/// 弹出菜单类型
+#[derive(Debug, Clone)]
+enum PopupMenu {
+    Power,
+    Tile {
+        group_idx: usize,
+        tile_idx: usize,
+        pos: Point<Pixels>,
+    },
+    App {
+        name: String,
+        target: String,
+        pos: Point<Pixels>,
+    },
+    Canvas {
+        pos: Point<Pixels>,
+    },
+}
+
+/// 删除分组时其中磁贴的去向
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TileFate {
+    /// 移入指定分组（删除前的分组索引）
+    MoveTo(usize),
+    /// 没有其他分组可移入时：保留磁贴，原分组改为未命名分组
+    KeepUnnamed,
+    /// 连同磁贴一起删除
+    Delete,
+}
+
+/// 分组显示名称（未命名时给出占位文字）
+fn group_display_name(g: &TileGroup) -> String {
+    let n = g.name.trim();
+    if n.is_empty() { "未命名分组".to_string() } else { n.to_string() }
+}
+
+/// 居中内联模态对话框（全程 `.occlude()` 渲染，不创建阻塞式 OS 弹窗）
+#[derive(Debug, Clone)]
+enum ModalDialog {
+    /// 重命名磁贴
+    RenameTile { group_idx: usize, tile_idx: usize },
+    /// 一站式磁贴启动设置（目标路径/网址、启动参数、工作目录、自定义图标、始终以管理员身份运行）
+    TileLaunchSettings {
+        group_idx: usize,
+        tile_idx: usize,
+        run_as_admin: bool,
+    },
+    /// 空白处右键「添加网址 / 路径…」
+    AddUrlOrPath,
+    /// 删除含磁贴分组的确认对话框（`fate` 为当前选中的磁贴去向）
+    DeleteGroup { group_idx: usize, fate: TileFate },
+    /// 删除开始菜单快捷方式确认对话框（移入回收站）
+    DeleteShortcut { name: String, target: String },
+}
+
+/// 底部 Toast / 撤销条状态
+#[derive(Clone)]
+struct ToastState {
+    message: String,
+    undo_groups: Option<Vec<TileGroup>>,
+    created_at: Instant,
+    duration: Duration,
+}
+
+/// 窗口八方向边缘拖拽缩放方向
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResizeDir {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+/// 正在进行的窗口边缘拖拽会话（在 16ms 协程中脱离 GPUI 借用执行 `place_only`）
+#[derive(Debug, Clone, Copy)]
+struct ResizeSession {
+    dir: ResizeDir,
+    start_cursor: (i32, i32),
+    start_rect: Rect32,
+    anchor: ShowAnchor,
+}
+
+/// 展平后的应用列表行（便于渲染与按索引滚动定位）
+enum ListRow {
+    Header(String),
+    Folder {
+        name: String,
+        target: Option<String>,
+        expanded: bool,
+    },
+    App {
+        name: String,
+        target: String,
+        indented: bool,
+        pinned: bool,
+    },
+}
+
+/// 延迟到 GPUI `App` 可变借用释放后再执行的 Win32 窗口操作
+///
+/// 避免在 `on_click` / `this.update` 借用期内同步触发 `WM_ACTIVATE` / `WM_SIZE` 等 `WndProc` 回调导致 `RefCell already borrowed` panic。
+enum PendingWinOp {
+    Show {
+        hwnd: HWND,
+        rect: Rect32,
+        scale: f64,
+        win11_round: bool,
+        blur: bool,
+        tint_abgr: u32,
+        /// 换到另一台显示器显示：保持 DWM 隐身，待按新缩放绘制一帧后再显现
+        keep_cloaked: bool,
+    },
+    Hide {
+        hwnd: HWND,
+    },
+    Resize {
+        hwnd: HWND,
+        rect: Rect32,
+        scale: f64,
+        win11_round: bool,
+    },
+    RefreshAppearance {
+        hwnd: HWND,
+        rect: Rect32,
+        scale: f64,
+        win11_round: bool,
+        blur: bool,
+        tint_abgr: u32,
+    },
+    RefreshAcrylic {
+        hwnd: HWND,
+        blur: bool,
+        tint_abgr: u32,
+    },
+}
+
+fn exec_win_op(op: PendingWinOp) -> bool {
+    match op {
+        PendingWinOp::Show {
+            hwnd,
+            rect,
+            scale,
+            win11_round,
+            blur,
+            tint_abgr,
+            keep_cloaked,
+        } => {
+            window_fx::place_and_show(hwnd, rect, scale, win11_round, blur, tint_abgr, keep_cloaked);
+            true
+        }
+        PendingWinOp::Hide { hwnd } => {
+            window_fx::hide_window(hwnd);
+            window_fx::empty_working_set();
+            false
+        }
+        PendingWinOp::Resize {
+            hwnd,
+            rect,
+            scale,
+            win11_round,
+        } => {
+            window_fx::place_only(hwnd, rect, scale, win11_round);
+            true
+        }
+        PendingWinOp::RefreshAppearance {
+            hwnd,
+            rect,
+            scale,
+            win11_round,
+            blur,
+            tint_abgr,
+        } => {
+            window_fx::place_only(hwnd, rect, scale, win11_round);
+            window_fx::set_acrylic(hwnd, blur, tint_abgr);
+            true
+        }
+        PendingWinOp::RefreshAcrylic {
+            hwnd,
+            blur,
+            tint_abgr,
+        } => {
+            window_fx::set_acrylic(hwnd, blur, tint_abgr);
+            false
+        }
+    }
+}
+
+/// 开始屏幕核心视图实体
+pub struct StartView {
+    cfg: AppConfig,
+    theme: ThemePalette,
+    focus_handle: FocusHandle,
+    hwnd: Option<HWND>,
+    current_anchor: Option<ShowAnchor>,
+    visible: bool,
+    visible_flag: Arc<AtomicBool>,
+    keep_open: bool,
+    last_show_at: Instant,
+    /// 上次显示所在显示器句柄（换屏显示时需等新缩放绘制完成再显现）
+    last_shown_monitor: Option<isize>,
+    /// 等待显现的隐身窗口：(hwnd, 目标缩放, 开始时刻, 已按目标缩放绘制的帧数)
+    reveal_pending: Option<(HWND, f64, Instant, u8)>,
+    hidden_since: Option<Instant>,
+    idle_trimmed: bool,
+    pending_win_op: Option<PendingWinOp>,
+    event_tx: Sender<SystemEvent>,
+    updater: Updater,
+
+    // 应用目录与搜索状态
+    catalog: CatalogResult,
+    catalog_rx: Option<Receiver<CatalogResult>>,
+    expanded_folders: HashSet<String>,
+    search_input: Entity<SearchInput>,
+    _search_sub: Subscription,
+    search_query: String,
+    selected_search_idx: usize,
+    app_scroll: ScrollHandle,
+    tiles_scroll: ScrollHandle,
+    letter_overlay: bool,
+
+    // 实时拖拽状态（磁贴 / 应用列表 / 分组）
+    pending_drag: Option<PendingDrag>,
+    active_drag: Option<ActiveDrag>,
+
+    // 图标与动态磁贴/背景图缓存
+    icons: IconCache,
+    live: LiveTileManager,
+
+    // 弹出菜单、分组标题就地编辑与居中对话框
+    popup: Option<PopupMenu>,
+    editing_group: Option<usize>,
+    modal: Option<ModalDialog>,
+    inline_input: Entity<SearchInput>,
+    _inline_sub: Subscription,
+    // 一站式磁贴启动设置 / 添加路径表单输入框
+    form_target_input: Entity<SearchInput>,
+    form_args_input: Entity<SearchInput>,
+    form_workdir_input: Entity<SearchInput>,
+    form_icon_input: Entity<SearchInput>,
+    _form_subs: Vec<Subscription>,
+
+    // 悬停高亮状态
+    hovered_tile: Option<(usize, usize)>,
+    hovered_group: Option<usize>,
+    /// 外部固定后短暂高亮的磁贴 ID
+    highlight_tile_id: Option<(String, Instant)>,
+
+    // 窗口边缘拖拽缩放状态
+    resize_session: Option<ResizeSession>,
+
+    // 底部操作反馈（含撤销快照）
+    toast: Option<ToastState>,
+
+    // 缓存窗口宽度与最近一次渲染 DPI 缩放，用于跨屏切换时自动同步布局与 IME 坐标
+    last_window_width: f32,
+    last_scale_factor: f32,
+}
+
+impl StartView {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        cfg: AppConfig,
+        event_tx: Sender<SystemEvent>,
+        event_rx: Receiver<SystemEvent>,
+        updater: Updater,
+        initial_show: bool,
+        initial_pin: Option<String>,
+        initial_open_settings: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let theme = ThemePalette::from_config(&cfg);
+        let focus_handle = cx.focus_handle();
+        let hwnd = window_fx::hwnd_from_handle(window);
+
+        if let Some(h) = hwnd {
+            window_fx::configure_start_window(h);
+            let mon = if cfg.win_key_monitor == "Primary" {
+                primary()
+            } else {
+                at_cursor()
+            };
+            let init_rect = compute_window_rect(
+                &cfg,
+                ShowAnchor {
+                    monitor: mon,
+                    button: button_on_monitor(mon.handle),
+                },
+                if cfg.app_list_collapsed {
+                    (cfg.width - APP_LIST_WIDTH as f64).max(380.0)
+                } else {
+                    cfg.width.max(380.0)
+                },
+            );
+            window_fx::set_corner_style(
+                h,
+                theme.win11_round,
+                mon.scale,
+                init_rect.width(),
+                init_rect.height(),
+            );
+            window_fx::set_acrylic(h, cfg.blur_background, theme.acrylic_tint_abgr);
+        }
+
+        // 异步扫描开始菜单与应用目录
+        let (cat_tx, cat_rx) = unbounded();
+        std::thread::Builder::new()
+            .name("AppCatalog".to_string())
+            .spawn(move || {
+                let res = scan_catalog();
+                let _ = cat_tx.send(res);
+            })
+            .ok();
+
+        let last_window_width = cfg.width as f32;
+        let visible_flag = Arc::new(AtomicBool::new(initial_show));
+        let search_input = cx.new(|cx| SearchInput::new(theme, Arc::clone(&visible_flag), cx));
+        let _search_sub =
+            cx.subscribe(&search_input, |this: &mut Self, _, ev: &SearchInputEvent, cx| {
+                match ev {
+                    SearchInputEvent::Changed(text) => {
+                        this.search_query = text.clone();
+                        this.selected_search_idx = 0;
+                        this.letter_overlay = false;
+                        cx.notify();
+                    }
+                    SearchInputEvent::MoveDown => {
+                        if !this.search_query.is_empty() {
+                            let count = this.filtered_apps().len();
+                            if count > 0 {
+                                this.selected_search_idx = (this.selected_search_idx + 1) % count;
+                                cx.notify();
+                            }
+                        }
+                    }
+                    SearchInputEvent::MoveUp => {
+                        if !this.search_query.is_empty() {
+                            let count = this.filtered_apps().len();
+                            if count > 0 {
+                                this.selected_search_idx =
+                                    (this.selected_search_idx + count - 1) % count;
+                                cx.notify();
+                            }
+                        }
+                    }
+                    SearchInputEvent::Submit => {
+                        if !this.search_query.is_empty() {
+                            let target_opt = {
+                                let apps = this.filtered_apps();
+                                apps.get(this.selected_search_idx)
+                                    .or_else(|| apps.first())
+                                    .and_then(|app| app.target.clone())
+                            };
+                            if let Some(target) = target_opt {
+                                this.launch_app_item(&target, None, None, false);
+                                cx.notify();
+                            }
+                        }
+                    }
+                    SearchInputEvent::Cancel => {
+                        if this.letter_overlay {
+                            this.letter_overlay = false;
+                        } else if this.popup.is_some() {
+                            this.popup = None;
+                        } else {
+                            this.hide_start();
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+
+        // 复用原生 IME 单行输入框作为分组重命名与模态框输入
+        let inline_input = cx.new(|cx| {
+            SearchInput::with_placeholder("请输入名称…", theme, Arc::clone(&visible_flag), cx)
+        });
+        let _inline_sub =
+            cx.subscribe(&inline_input, |this: &mut Self, _, ev: &SearchInputEvent, cx| {
+                match ev {
+                    SearchInputEvent::Submit => {
+                        this.commit_inline_edit(cx);
+                        cx.notify();
+                    }
+                    SearchInputEvent::Cancel => {
+                        this.editing_group = None;
+                        this.modal = None;
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            });
+
+        // 一站式磁贴启动设置 / 添加路径表单的 4 个原生 IME 输入框
+        let form_target_input = cx.new(|cx| {
+            SearchInput::with_placeholder(
+                r"文件路径 / https://网址 / shell:AppsFolder\...",
+                theme,
+                Arc::clone(&visible_flag),
+                cx,
+            )
+        });
+        let form_args_input = cx.new(|cx| {
+            SearchInput::with_placeholder("可选启动参数（留空表示无参数）", theme, Arc::clone(&visible_flag), cx)
+        });
+        let form_workdir_input = cx.new(|cx| {
+            SearchInput::with_placeholder("留空则自动使用目标所在目录", theme, Arc::clone(&visible_flag), cx)
+        });
+        let form_icon_input = cx.new(|cx| {
+            SearchInput::with_placeholder("留空使用默认图标（支持 .png / .ico / .exe）", theme, Arc::clone(&visible_flag), cx)
+        });
+        let mut _form_subs = Vec::new();
+        for inp_ent in [
+            &form_target_input,
+            &form_args_input,
+            &form_workdir_input,
+            &form_icon_input,
+        ] {
+            _form_subs.push(cx.subscribe(
+                inp_ent,
+                |this: &mut Self, _, ev: &SearchInputEvent, cx| match ev {
+                    SearchInputEvent::Submit => {
+                        this.commit_modal_form(cx);
+                        cx.notify();
+                    }
+                    SearchInputEvent::Cancel => {
+                        this.modal = None;
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            ));
+        }
+
+        let mut live = LiveTileManager::new();
+        live.sync_background_image(cfg.background_image.as_deref());
+
+        let mut view = Self {
+            cfg,
+            theme,
+            focus_handle,
+            hwnd,
+            current_anchor: None,
+            visible: initial_show,
+            visible_flag,
+            keep_open: false,
+            last_show_at: Instant::now(),
+            last_shown_monitor: None,
+            reveal_pending: None,
+            hidden_since: if initial_show {
+                None
+            } else {
+                Some(Instant::now())
+            },
+            idle_trimmed: false,
+            pending_win_op: None,
+            event_tx: event_tx.clone(),
+            updater,
+            catalog: CatalogResult::default(),
+            catalog_rx: Some(cat_rx),
+            expanded_folders: HashSet::new(),
+            search_input,
+            _search_sub,
+            search_query: String::new(),
+            selected_search_idx: 0,
+            app_scroll: ScrollHandle::new(),
+            tiles_scroll: ScrollHandle::new(),
+            letter_overlay: false,
+            pending_drag: None,
+            active_drag: None,
+            icons: IconCache::new(),
+            live,
+            popup: None,
+            editing_group: None,
+            modal: None,
+            inline_input,
+            _inline_sub,
+            form_target_input,
+            form_args_input,
+            form_workdir_input,
+            form_icon_input,
+            _form_subs,
+            hovered_tile: None,
+            hovered_group: None,
+            highlight_tile_id: None,
+            resize_session: None,
+            toast: None,
+            last_window_width,
+            last_scale_factor: window.scale_factor(),
+        };
+
+        view.compact_all_groups();
+
+        if let Some(pin_path) = initial_pin {
+            view.pin_from_external(&pin_path, cx);
+        } else if initial_open_settings {
+            view.hide_start();
+            let _ = event_tx.try_send(SystemEvent::OpenSettings);
+        } else if initial_show {
+            let init_anchor = view.keyboard_anchor();
+            view.show_start(init_anchor, cx);
+        } else if let Some(h) = hwnd {
+            view.pending_win_op = Some(PendingWinOp::Hide { hwnd: h });
+        }
+
+        // 后台协程：以 16ms 间隔消费 Win32 Hook/托盘/设置事件、图标与照片就绪通知、窗口缩放与待执行窗口操作
+        cx.spawn(async move |this, cx| {
+            let mut tick_count: u64 = 0;
+            // 已置顶的设置窗口句柄及当时开始屏幕的显示时刻（开始屏幕重新显示后需再次压到其上方）
+            let mut settings_raised: Option<(isize, Instant)> = None;
+            loop {
+                let mut events = Vec::new();
+                while let Ok(ev) = event_rx.try_recv() {
+                    events.push(ev);
+                }
+
+                // 在 `this.update` 借用期内仅更新纯内存状态并取出待执行的 Win32 操作
+                let step_result = this.update(cx, |view, cx| {
+                    let mut need_notify = false;
+                    // None=不打开设置；Some(None)=打开默认页；Some(Some(tab))=直达指定页
+                    let mut open_settings_tab: Option<Option<crate::ui::settings_view::SettingsTab>> =
+                        None;
+                    let mut tray_menu_pos: Option<(i32, i32)> = None;
+                    let mut global_click_pos: Option<(i32, i32)> = None;
+
+                    for ev in events {
+                        match ev {
+                            SystemEvent::OpenSettings => {
+                                open_settings_tab = Some(None);
+                            }
+                            SystemEvent::OpenAbout => {
+                                open_settings_tab =
+                                    Some(Some(crate::ui::settings_view::SettingsTab::About));
+                            }
+                            SystemEvent::TrayContextMenu(x, y) => {
+                                tray_menu_pos = Some((x, y));
+                            }
+                            SystemEvent::GlobalMouseDown(x, y) => {
+                                global_click_pos = Some((x, y));
+                                view.handle_system_event(SystemEvent::GlobalMouseDown(x, y), cx);
+                                need_notify = true;
+                            }
+                            other => {
+                                view.handle_system_event(other, cx);
+                                need_notify = true;
+                            }
+                        }
+                    }
+
+                    // 处理正在进行的边缘拖拽缩放（脱离 GPUI 借用后执行 SetWindowPos）
+                    let mut live_resize_op: Option<PendingWinOp> = None;
+                    if let Some(sess) = view.resize_session {
+                        if is_lbutton_down() {
+                            if let Some(cur) = cursor_pos() {
+                                let new_rect = compute_drag_resize_rect(sess, cur);
+                                if let Some(h) = view.hwnd {
+                                    view.last_window_width =
+                                        (new_rect.width() as f64 / sess.anchor.monitor.scale.max(0.5))
+                                            as f32;
+                                    live_resize_op = Some(PendingWinOp::Resize {
+                                        hwnd: h,
+                                        rect: new_rect,
+                                        scale: sess.anchor.monitor.scale,
+                                        win11_round: view.theme.win11_round,
+                                    });
+                                    need_notify = true;
+                                }
+                            }
+                        } else {
+                            // 松开鼠标左键：贴齐宽度并持久化
+                            if let Some(cur) = cursor_pos() {
+                                let raw_rect = compute_drag_resize_rect(sess, cur);
+                                view.finish_resize(sess, raw_rect);
+                                need_notify = true;
+                            } else {
+                                view.resize_session = None;
+                            }
+                        }
+                    }
+
+                    // 拖拽期间驱动窗口外鼠标坐标同步、定时触发（400ms 右缘加宽 / 350ms 空白新建分组 / 250ms 分组新建右列）、上下边缘滚屏与防粘手松手兜底
+                    if view.active_drag.is_some() {
+                        if !is_lbutton_down() {
+                            view.commit_active_drag();
+                            need_notify = true;
+                        } else {
+                            // 鼠标移出开始屏幕窗口边界（例如向右拖出窗口新建分组列）时，GPUI 不再派发 MouseMoveEvent，
+                            // 这里用 Win32 全局光标坐标换算窗口内逻辑坐标继续驱动拖拽。
+                            if let (Some(hwnd), Some(anchor), Some(cur)) =
+                                (view.hwnd, view.current_anchor, cursor_pos())
+                            {
+                                if let Some(wrect) = window_fx::window_rect(hwnd) {
+                                    let scale = anchor.monitor.scale.max(0.5) as f32;
+                                    let win_pos = (
+                                        (cur.0 - wrect.l) as f32 / scale,
+                                        (cur.1 - wrect.t) as f32 / scale,
+                                    );
+                                    let prev_pos = view
+                                        .active_drag
+                                        .as_ref()
+                                        .map(|d| d.cursor_win())
+                                        .unwrap_or(win_pos);
+                                    let outside_win = cur.0 < wrect.l
+                                        || cur.0 > wrect.r
+                                        || cur.1 < wrect.t
+                                        || cur.1 > wrect.b;
+                                    if outside_win
+                                        && ((win_pos.0 - prev_pos.0).abs() > 1.0
+                                            || (win_pos.1 - prev_pos.1).abs() > 1.0)
+                                    {
+                                        let (cpos, in_board) = view.board_content_pos(win_pos);
+                                        let avail_w = view.board_avail_width();
+                                        let max_avail_w = view.max_board_avail_width();
+                                        let metrics = TileMetrics::from_config(&view.cfg);
+                                        if let Some(ref mut drag) = view.active_drag {
+                                            drag.set_cursor_win(win_pos);
+                                            if update_drag(
+                                                drag,
+                                                &mut view.cfg,
+                                                avail_w,
+                                                max_avail_w,
+                                                metrics,
+                                                cpos,
+                                                in_board,
+                                                false,
+                                            ) {
+                                                view.ensure_width_for_groups();
+                                            }
+                                            need_notify = true;
+                                        }
+                                    }
+                                }
+                            }
+
+                            let avail_w = view.board_avail_width();
+                            let max_avail_w = view.max_board_avail_width();
+                            let metrics = TileMetrics::from_config(&view.cfg);
+                            if let Some(ref mut drag) = view.active_drag {
+                                if tick_drag_timers(
+                                    drag,
+                                    &mut view.cfg,
+                                    avail_w,
+                                    max_avail_w,
+                                    metrics,
+                                ) {
+                                    view.ensure_width_for_groups();
+                                    need_notify = true;
+                                }
+                            }
+                            if view.auto_scroll_board_during_drag() {
+                                need_notify = true;
+                            }
+                        }
+                    } else if view.pending_drag.is_some() && !is_lbutton_down() {
+                        view.pending_drag = None;
+                    }
+
+                    // 检查应用目录扫描结果
+                    if let Some(rx) = &view.catalog_rx {
+                        if let Ok(res) = rx.try_recv() {
+                            view.catalog = res;
+                            view.catalog_rx = None;
+                            need_notify = true;
+                        }
+                    }
+
+                    // 检查新加载完成的图标与照片/背景图
+                    if view.icons.poll_updates() {
+                        need_notify = true;
+                    }
+                    if view.live.poll_updates(&view.cfg) {
+                        need_notify = true;
+                    }
+
+                    // 清理过期 Toast 与新固定磁贴高亮
+                    if let Some(toast) = &view.toast {
+                        if toast.created_at.elapsed() > toast.duration {
+                            view.toast = None;
+                            need_notify = true;
+                        }
+                    }
+                    if let Some((_, at)) = &view.highlight_tile_id {
+                        if at.elapsed() > Duration::from_secs(3) {
+                            view.highlight_tile_id = None;
+                            need_notify = true;
+                        }
+                    }
+
+                    // 窗口可见时每秒驱动一次动态磁贴采样与轮播
+                    if view.visible && tick_count % 60 == 0 {
+                        if view.live.tick_second(&view.cfg) {
+                            need_notify = true;
+                        }
+                    }
+
+                    // 窗口隐藏超过 30 秒后释放应用列表临时图标缓存与工作集内存
+                    if !view.visible && !view.idle_trimmed {
+                        if let Some(since) = view.hidden_since {
+                            if since.elapsed() > Duration::from_secs(30) {
+                                view.icons.clear_transient();
+                                window_fx::empty_working_set();
+                                view.idle_trimmed = true;
+                            }
+                        }
+                    }
+
+                    // 换屏显示：已按新缩放绘制过一帧（再隔一个周期确保已上屏）或等待超时后取消隐身
+                    let reveal = match view.reveal_pending {
+                        Some((hwnd, _, since, frames))
+                            if !view.visible
+                                || frames >= 2
+                                || since.elapsed() > Duration::from_millis(400) =>
+                        {
+                            view.reveal_pending = None;
+                            Some(hwnd)
+                        }
+                        Some(_) => {
+                            need_notify = true;
+                            None
+                        }
+                        None => None,
+                    };
+
+                    if need_notify {
+                        cx.notify();
+                    }
+
+                    let op = live_resize_op.or_else(|| view.pending_win_op.take());
+                    let cfg_snap = open_settings_tab.map(|tab| {
+                        (
+                            view.cfg.clone(),
+                            view.event_tx.clone(),
+                            view.updater.clone(),
+                            tab,
+                        )
+                    });
+                    let tray_payload = tray_menu_pos.map(|(x, y)| {
+                        (
+                            x,
+                            y,
+                            view.cfg.clone(),
+                            view.event_tx.clone(),
+                            view.updater.clone(),
+                        )
+                    });
+                    let start_shown = view.visible.then_some(view.last_show_at);
+                    (op, cfg_snap, tray_payload, global_click_pos, start_shown, reveal)
+                });
+
+                match step_result {
+                    Ok((
+                        op,
+                        open_settings_payload,
+                        tray_menu_payload,
+                        global_click_pos,
+                        start_shown,
+                        reveal,
+                    )) => {
+                        if let Some(op) = op {
+                            if exec_win_op(op) {
+                                let _ = this.update(cx, |_, cx| cx.notify());
+                            }
+                        }
+                        if let Some(h) = reveal {
+                            window_fx::set_cloaked(h, false);
+                        }
+                        // 开始屏幕是置顶窗口：显示期间把设置窗口一并置顶并压在其上方，
+                        // 方便边调整设置边查看效果；开始屏幕隐藏后恢复为普通窗口
+                        let settings = crate::ui::settings_view::settings_hwnd();
+                        match (settings, start_shown) {
+                            (Some(h), Some(shown_at)) => {
+                                if settings_raised != Some((h.0 as isize, shown_at)) {
+                                    window_fx::set_topmost(h, true);
+                                    settings_raised = Some((h.0 as isize, shown_at));
+                                }
+                            }
+                            _ => {
+                                if let Some((raw, _)) = settings_raised.take() {
+                                    if let Some(h) = settings.filter(|h| h.0 as isize == raw) {
+                                        window_fx::set_topmost(h, false);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((gx, gy)) = global_click_pos {
+                            let _ = cx.update(|app| {
+                                crate::ui::tray_menu::close_if_outside(gx, gy, app);
+                            });
+                        }
+                        if let Some((tx_x, tx_y, cfg_snap, tx_clone, updater_clone)) =
+                            tray_menu_payload
+                        {
+                            let _ = cx.update(|app| {
+                                crate::ui::tray_menu::toggle_or_open_tray_menu(
+                                    tx_x,
+                                    tx_y,
+                                    cfg_snap,
+                                    tx_clone,
+                                    updater_clone,
+                                    app,
+                                );
+                            });
+                        }
+                        if let Some((cfg_snap, tx_clone, updater_clone, tab)) =
+                            open_settings_payload
+                        {
+                            let _ = cx.update(|app| {
+                                crate::ui::settings_view::open_or_focus_settings(
+                                    cfg_snap,
+                                    tx_clone,
+                                    updater_clone,
+                                    tab,
+                                    app,
+                                );
+                            });
+                        }
+                    }
+                    Err(_) => break,
+                }
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                tick_count = tick_count.wrapping_add(1);
+            }
+        })
+        .detach();
+
+        view
+    }
+
+    /// 键盘 / 快捷键 / 托盘触发时的默认锚点
+    fn keyboard_anchor(&self) -> ShowAnchor {
+        let mon = if self.cfg.win_key_monitor == "Primary" {
+            primary()
+        } else {
+            at_cursor()
+        };
+        let btn = button_on_monitor(mon.handle);
+        ShowAnchor {
+            monitor: mon,
+            button: btn,
+        }
+    }
+
+    /// 计算当前有效窗口宽度（应用列表收起时减去列表宽）
+    fn effective_dip_width(&self) -> f64 {
+        let w = if self.cfg.app_list_collapsed {
+            self.cfg.width - APP_LIST_WIDTH as f64
+        } else {
+            self.cfg.width
+        };
+        w.max(MIN_WIN_WIDTH)
+    }
+
+    /// 拖动边缘/四角松手时贴齐宽度并保存（对齐 C# `EndResize` + `SnapWidthToGroups`）
+    fn finish_resize(&mut self, sess: ResizeSession, raw_rect: Rect32) {
+        self.resize_session = None;
+        let scale = sess.anchor.monitor.scale.max(0.5);
+        let raw_dip_w = (raw_rect.width() as f64 / scale).clamp(MIN_WIN_WIDTH, 2200.0);
+        let raw_dip_h = (raw_rect.height() as f64 / scale).clamp(MIN_WIN_HEIGHT, 1600.0);
+
+        let vertical_only = matches!(sess.dir, ResizeDir::Top | ResizeDir::Bottom);
+        let list_w = if self.cfg.app_list_collapsed {
+            0.0
+        } else {
+            APP_LIST_WIDTH as f64
+        };
+
+        let snapped_dip_w = if vertical_only {
+            self.effective_dip_width()
+        } else {
+            // 水平拖动时将右侧磁贴区贴齐到整数分组栏宽（最少 1 栏）
+            let metrics = TileMetrics::from_config(&self.cfg);
+            let col_w = metrics.group_column_width(metrics.group_cells) as f64;
+            let chrome = RAIL_WIDTH as f64 + list_w + 40.0;
+            let board_w = (raw_dip_w - chrome).max(col_w);
+            let cols = (board_w / col_w).round().max(1.0);
+            (chrome + cols * col_w).clamp(MIN_WIN_WIDTH, 2200.0)
+        };
+
+        self.cfg.width = if self.cfg.app_list_collapsed {
+            snapped_dip_w + APP_LIST_WIDTH as f64
+        } else {
+            snapped_dip_w
+        };
+        self.cfg.height = raw_dip_h.round();
+        self.save_config();
+
+        if let Some(hwnd) = self.hwnd {
+            let rect = compute_window_rect(&self.cfg, sess.anchor, self.effective_dip_width());
+            self.last_window_width = (rect.width() as f64 / scale) as f32;
+            self.pending_win_op = Some(PendingWinOp::Resize {
+                hwnd,
+                rect,
+                scale,
+                win11_round: self.theme.win11_round,
+            });
+        }
+    }
+
+    /// 处理底层 Win32 事件与设置中心同步事件
+    fn handle_system_event(&mut self, ev: SystemEvent, cx: &mut Context<Self>) {
+        match ev {
+            SystemEvent::WinTapped | SystemEvent::HotkeyPressed => {
+                let anchor = self.keyboard_anchor();
+                self.toggle_start(anchor, cx);
+            }
+            SystemEvent::StartButtonClicked(btn_rect) => {
+                let mon = from_handle(handle_from_rect(btn_rect));
+                self.toggle_start(
+                    ShowAnchor {
+                        monitor: mon,
+                        button: Some(btn_rect),
+                    },
+                    cx,
+                );
+            }
+            SystemEvent::GlobalMouseDown(x, y) => {
+                if !self.visible
+                    || self.keep_open
+                    || self.resize_session.is_some()
+                    || self.active_drag.is_some()
+                    || self.modal.is_some()
+                {
+                    return;
+                }
+                if self.last_show_at.elapsed() < Duration::from_millis(180) {
+                    return;
+                }
+                // 点在本进程其他窗口（如设置中心窗口）内时不关闭开始屏幕
+                if is_point_in_own_process(x, y) {
+                    return;
+                }
+                if let Some(h) = self.hwnd {
+                    if let Some(r) = window_fx::window_rect(h) {
+                        if !r.contains(x, y) {
+                            self.hide_start();
+                        }
+                    }
+                }
+            }
+            SystemEvent::ShowRequested | SystemEvent::TrayOpen => {
+                let anchor = self.keyboard_anchor();
+                self.show_start(anchor, cx);
+            }
+            SystemEvent::TrayRefresh => {
+                self.refresh_catalog();
+                self.set_toast("正在刷新应用列表…");
+            }
+            SystemEvent::TrayOpenConfigDir => {
+                let dir = ConfigStore::dir();
+                let _ = std::fs::create_dir_all(&dir);
+                if let Some(s) = dir.to_str() {
+                    launch(s, None, false);
+                }
+            }
+            SystemEvent::TrayExit => {
+                ConfigStore::save(&self.cfg);
+                hook::stop_hooks();
+                cx.quit();
+            }
+            SystemEvent::ThemeChanged => {
+                self.apply_theme_refresh(cx);
+            }
+            SystemEvent::PinFromExternal(path) => {
+                self.pin_from_external(&path, cx);
+            }
+            SystemEvent::PhotoFolderPicked { tile_id, folder } => {
+                for g in &mut self.cfg.groups {
+                    for t in &mut g.tiles {
+                        if t.id == tile_id {
+                            t.target = Some(folder.clone());
+                            self.live.reset_photo_tile(&t.id, Some(&folder));
+                            self.set_toast(format!("已切换照片目录：{}", short_folder_name(&folder)));
+                            self.save_config();
+                            return;
+                        }
+                    }
+                }
+            }
+            SystemEvent::SettingsUpdated(new_cfg) => {
+                self.apply_settings_from_window(new_cfg, cx);
+            }
+            SystemEvent::PreviewModeChanged(on) => {
+                self.keep_open = on;
+                if on {
+                    let anchor = self.keyboard_anchor();
+                    self.show_start(anchor, cx);
+                } else {
+                    self.hide_start();
+                }
+            }
+            SystemEvent::ModalFieldPicked { field, path } => match field {
+                ModalPickField::TileTarget => {
+                    self.form_target_input
+                        .update(cx, |inp, cx| inp.set_text(path, false, cx));
+                }
+                ModalPickField::TileWorkDir => {
+                    self.form_workdir_input
+                        .update(cx, |inp, cx| inp.set_text(path, false, cx));
+                }
+                ModalPickField::TileIcon => {
+                    self.form_icon_input
+                        .update(cx, |inp, cx| inp.set_text(path, false, cx));
+                }
+                ModalPickField::AddUrlTarget => {
+                    let guessed = guess_title_from_target(&path);
+                    self.form_target_input
+                        .update(cx, |inp, cx| inp.set_text(path, false, cx));
+                    if self.form_args_input.read(cx).text().trim().is_empty() {
+                        self.form_args_input
+                            .update(cx, |inp, cx| inp.set_text(guessed, false, cx));
+                    }
+                }
+            },
+            SystemEvent::LaunchFailed { target, reason } => {
+                let short = guess_title_from_target(&target);
+                self.toast = Some(ToastState {
+                    message: format!("无法启动「{short}」：{reason}"),
+                    undo_groups: None,
+                    created_at: Instant::now(),
+                    duration: Duration::from_secs(5),
+                });
+            }
+            SystemEvent::OpenSettings
+            | SystemEvent::OpenAbout
+            | SystemEvent::TrayContextMenu(_, _) => {}
+        }
+    }
+
+    fn apply_theme_refresh(&mut self, cx: &mut Context<Self>) {
+        self.theme = ThemePalette::from_config(&self.cfg);
+        let theme = self.theme;
+        self.search_input
+            .update(cx, |inp, _| inp.update_theme(theme));
+        self.inline_input
+            .update(cx, |inp, _| inp.update_theme(theme));
+        for f in [
+            &self.form_target_input,
+            &self.form_args_input,
+            &self.form_workdir_input,
+            &self.form_icon_input,
+        ] {
+            f.update(cx, |inp, _| inp.update_theme(theme));
+        }
+        if let Some(hwnd) = self.hwnd {
+            self.pending_win_op = Some(PendingWinOp::RefreshAcrylic {
+                hwnd,
+                blur: self.cfg.blur_background,
+                tint_abgr: self.theme.acrylic_tint_abgr,
+            });
+        }
+    }
+
+    /// 接收设置中心发来的最新配置并立即生效（保持当前分组数据不被旧快照覆盖）
+    fn apply_settings_from_window(&mut self, mut new_cfg: AppConfig, cx: &mut Context<Self>) {
+        let icon_reload_needed = (self.cfg.tile_cell - new_cfg.tile_cell).abs() > 0.5
+            || self.cfg.tile_content_layout != new_cfg.tile_content_layout;
+        // 磁贴尺寸或分组每行磁贴数变化会改变每栏宽度，窗口宽度需随之同步
+        let (old_m, new_m) = (TileMetrics::from_config(&self.cfg), TileMetrics::from_config(&new_cfg));
+        let column_width_changed =
+            (old_m.cell - new_m.cell).abs() > 0.1 || old_m.group_cells != new_m.group_cells;
+
+        // 保留主视图最新的分组磁贴与窗口尺寸（设置窗口不直接编辑磁贴）
+        new_cfg.groups = self.cfg.groups.clone();
+        new_cfg.width = self.cfg.width;
+        new_cfg.height = self.cfg.height;
+        new_cfg.app_list_collapsed = self.cfg.app_list_collapsed;
+
+        // 实时同步底层钩子、托盘图标与全局快捷键
+        hook::set_enabled(new_cfg.take_over_win_key, new_cfg.take_over_start_button);
+        if self.cfg.show_tray_icon != new_cfg.show_tray_icon {
+            update_tray_visible(new_cfg.show_tray_icon);
+        }
+        if self.cfg.hotkey != new_cfg.hotkey {
+            update_hotkey(&new_cfg.hotkey);
+        }
+
+        self.cfg = new_cfg;
+        self.theme = ThemePalette::from_config(&self.cfg);
+        let theme = self.theme;
+        self.search_input
+            .update(cx, |inp, _| inp.update_theme(theme));
+        self.inline_input
+            .update(cx, |inp, _| inp.update_theme(theme));
+        self.live
+            .sync_background_image(self.cfg.background_image.as_deref());
+        if icon_reload_needed {
+            self.icons.clear_all();
+        }
+        if column_width_changed {
+            // 按分组已保存的栏位重算所需宽度（保持栏数不变），可见时随后的 RefreshAppearance 会按新宽度调整窗口
+            let target = self.required_expanded_width();
+            if self.visible {
+                self.apply_expanded_width(target);
+            } else {
+                self.cfg.width = target.max(MIN_WIN_WIDTH);
+            }
+        }
+        self.save_config();
+
+        if self.visible {
+            if let (Some(hwnd), Some(anchor)) = (self.hwnd, self.current_anchor) {
+                let rect = compute_window_rect(&self.cfg, anchor, self.effective_dip_width());
+                self.last_window_width =
+                    (rect.width() as f64 / anchor.monitor.scale.max(0.5)) as f32;
+                self.pending_win_op = Some(PendingWinOp::RefreshAppearance {
+                    hwnd,
+                    rect,
+                    scale: anchor.monitor.scale,
+                    win11_round: self.theme.win11_round,
+                    blur: self.cfg.blur_background,
+                    tint_abgr: self.theme.acrylic_tint_abgr,
+                });
+            }
+        }
+    }
+
+    /// 同显示器再次触发 → 隐藏；另一显示器触发 → 移过去显示
+    fn toggle_start(&mut self, anchor: ShowAnchor, cx: &mut Context<Self>) {
+        if self.visible
+            && self
+                .current_anchor
+                .is_some_and(|a| a.monitor.handle == anchor.monitor.handle)
+        {
+            self.hide_start();
+        } else {
+            self.show_start(anchor, cx);
+        }
+    }
+
+    fn show_start(&mut self, anchor: ShowAnchor, cx: &mut Context<Self>) {
+        self.theme = ThemePalette::from_config(&self.cfg);
+        self.popup = None;
+        self.letter_overlay = false;
+        self.editing_group = None;
+        self.modal = None;
+        self.current_anchor = Some(anchor);
+        self.visible = true;
+        self.hidden_since = None;
+        self.idle_trimmed = false;
+        self.visible_flag.store(true, Ordering::Relaxed);
+        self.last_show_at = Instant::now();
+        self.search_query.clear();
+        self.selected_search_idx = 0;
+        let theme = self.theme;
+        self.search_input.update(cx, |inp, cx| {
+            inp.update_theme(theme);
+            inp.clear(cx);
+            inp.reset_cursor_blink();
+        });
+        self.inline_input
+            .update(cx, |inp, _| inp.update_theme(theme));
+
+        // 显示瞬间先刷一次动态磁贴数据，确保秒开不显示旧数值
+        let _ = self.live.tick_second(&self.cfg);
+
+        if let Some(hwnd) = self.hwnd {
+            let rect = compute_window_rect(&self.cfg, anchor, self.effective_dip_width());
+            self.last_window_width = (rect.width() as f64 / anchor.monitor.scale.max(0.5)) as f32;
+            let monitor_changed = self.last_shown_monitor != Some(anchor.monitor.handle);
+            self.last_shown_monitor = Some(anchor.monitor.handle);
+            self.reveal_pending =
+                monitor_changed.then(|| (hwnd, anchor.monitor.scale, Instant::now(), 0));
+            self.pending_win_op = Some(PendingWinOp::Show {
+                hwnd,
+                rect,
+                scale: anchor.monitor.scale,
+                win11_round: self.theme.win11_round,
+                blur: self.cfg.blur_background,
+                tint_abgr: self.theme.acrylic_tint_abgr,
+                keep_cloaked: monitor_changed,
+            });
+        }
+    }
+
+    fn hide_start(&mut self) {
+        if !self.visible {
+            return;
+        }
+        self.cancel_active_drag();
+        self.visible = false;
+        self.hidden_since = Some(Instant::now());
+        self.idle_trimmed = false;
+        self.visible_flag.store(false, Ordering::Relaxed);
+        self.popup = None;
+        self.letter_overlay = false;
+        self.editing_group = None;
+        self.modal = None;
+        self.hovered_tile = None;
+        self.hovered_group = None;
+        self.resize_session = None;
+        if let Some(hwnd) = self.hwnd {
+            self.pending_win_op = Some(PendingWinOp::Hide { hwnd });
+        }
+    }
+
+    fn refresh_catalog(&mut self) {
+        let (cat_tx, cat_rx) = unbounded();
+        self.catalog_rx = Some(cat_rx);
+        std::thread::Builder::new()
+            .name("AppCatalog".to_string())
+            .spawn(move || {
+                let res = scan_catalog();
+                let _ = cat_tx.send(res);
+            })
+            .ok();
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some(ToastState {
+            message: msg.into(),
+            undo_groups: None,
+            created_at: Instant::now(),
+            duration: Duration::from_secs(3),
+        });
+    }
+
+    fn set_undo_toast(&mut self, msg: impl Into<String>, snapshot: Vec<TileGroup>) {
+        self.toast = Some(ToastState {
+            message: msg.into(),
+            undo_groups: Some(snapshot),
+            created_at: Instant::now(),
+            duration: Duration::from_secs(6),
+        });
+    }
+
+    fn perform_undo(&mut self) {
+        if let Some(toast) = self.toast.take() {
+            if let Some(groups) = toast.undo_groups {
+                self.cfg.groups = groups;
+                self.save_config();
+                self.set_toast("已撤销上一步操作");
+            }
+        }
+    }
+
+    fn save_config(&self) {
+        ConfigStore::save(&self.cfg);
+    }
+
+    fn is_target_pinned(&self, target: &str) -> bool {
+        self.cfg.groups.iter().any(|g| {
+            g.tiles.iter().any(|t| {
+                t.target
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(target))
+            })
+        })
+    }
+
+    /// 固定应用到指定分组（或第一个分组），返回新建磁贴 ID
+    fn pin_app(&mut self, name: String, target: String, group_idx: Option<usize>) -> String {
+        if self.cfg.groups.is_empty() {
+            self.cfg.groups.push(TileGroup::new("新分组"));
+        }
+        let gi = group_idx
+            .filter(|&i| i < self.cfg.groups.len())
+            .unwrap_or(0);
+        let tile = Tile::new_app(name.clone(), target, TileSize::Medium);
+        let id = tile.id.clone();
+        self.cfg.groups[gi].tiles.push(tile);
+        self.save_config();
+        self.set_toast(format!("已固定「{name}」"));
+        id
+    }
+
+    /// 从资源管理器右键菜单（`--pin`）或外部拖放固定路径
+    fn pin_from_external(&mut self, raw_path: &str, cx: &mut Context<Self>) {
+        let p = Path::new(raw_path.trim());
+        if !p.exists() {
+            return;
+        }
+        let name = display_name_for_path(p);
+        let id = self.pin_app(name, raw_path.trim().to_string(), None);
+        self.highlight_tile_id = Some((id, Instant::now()));
+        if self.cfg.show_after_pin {
+            let anchor = self.keyboard_anchor();
+            self.show_start(anchor, cx);
+        }
+    }
+
+    /// 从外部资源管理器拖入多个文件/文件夹固定到指定分组（或新建分组）
+    fn pin_external_paths(&mut self, paths: &[std::path::PathBuf], group_idx: Option<usize>) {
+        let mut count = 0usize;
+        let mut last_id = None;
+        for p in paths {
+            if !p.exists() {
+                continue;
+            }
+            let Some(path_str) = p.to_str() else { continue };
+            let name = display_name_for_path(p);
+            let id = self.pin_app(name, path_str.to_string(), group_idx);
+            last_id = Some(id);
+            count += 1;
+        }
+        if count > 0 {
+            if let Some(id) = last_id {
+                self.highlight_tile_id = Some((id, Instant::now()));
+            }
+            if count > 1 {
+                self.set_toast(format!("已固定 {count} 个项目"));
+            }
+        }
+    }
+
+    /// 添加动态磁贴（时钟 / 日历 / 系统监视 / 照片）
+    fn add_live_tile(&mut self, kind: TileKind) {
+        if self.cfg.groups.is_empty() {
+            self.cfg.groups.push(TileGroup::new("新分组"));
+        }
+        let tile = Tile::new_live(kind);
+        let id = tile.id.clone();
+        let title = tile.title.clone();
+        self.cfg.groups[0].tiles.push(tile);
+        self.save_config();
+        let _ = self.live.tick_second(&self.cfg);
+        self.highlight_tile_id = Some((id, Instant::now()));
+        self.set_toast(format!("已添加「{title}」动态磁贴"));
+    }
+
+    /// 删除磁贴后收拢布局：压缩受影响分组中的空行，并让同栏下方的分组随之上移
+    fn reflow_after_tile_removal(&mut self, before: &[TileGroup], affected: &[usize]) -> bool {
+        let metrics = TileMetrics::from_config(&self.cfg);
+        let avail_w = self.board_avail_width();
+        let old_canvas = layout_groups_canvas(before, avail_w, metrics, None, None);
+        let mut changed = false;
+        for &gi in affected {
+            if let Some(g) = self.cfg.groups.get_mut(gi) {
+                changed |= compact_empty_rows(g, metrics.group_cells, metrics);
+            }
+        }
+        changed |= normalize_group_widths(&mut self.cfg.groups, metrics.group_cells, metrics);
+        let new_canvas = layout_groups_canvas(&self.cfg.groups, avail_w, metrics, None, None);
+        changed |=
+            lift_groups_below_shrunk(&old_canvas, &new_canvas, &mut self.cfg.groups, metrics.pitch());
+        changed
+    }
+
+    /// 启动时收拢所有分组中遗留的空行（例如旧版本取消固定后留下的空白）
+    fn compact_all_groups(&mut self) {
+        let before = self.cfg.groups.clone();
+        let all: Vec<usize> = (0..before.len()).collect();
+        if self.reflow_after_tile_removal(&before, &all) {
+            self.save_config();
+        }
+    }
+
+    /// 取消固定磁贴（带 6 秒撤销条）
+    fn unpin_tile(&mut self, group_idx: usize, tile_idx: usize) {
+        let snapshot = self.cfg.groups.clone();
+        if let Some(g) = self.cfg.groups.get_mut(group_idx) {
+            if tile_idx < g.tiles.len() {
+                let removed = g.tiles.remove(tile_idx);
+                self.reflow_after_tile_removal(&snapshot, &[group_idx]);
+                self.snap_width_to_groups();
+                self.save_config();
+                self.set_undo_toast(format!("已取消固定「{}」", removed.title), snapshot);
+            }
+        }
+    }
+
+    /// 按目标路径取消固定所有匹配的磁贴（供应用列表右键「取消固定」使用）
+    fn unpin_by_target(&mut self, target: &str) {
+        let snapshot = self.cfg.groups.clone();
+        let mut removed_title = None;
+        let mut affected = Vec::new();
+        for (gi, g) in self.cfg.groups.iter_mut().enumerate() {
+            let before = g.tiles.len();
+            g.tiles.retain(|t| {
+                let matched = t
+                    .target
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(target));
+                if matched && removed_title.is_none() {
+                    removed_title = Some(t.title.clone());
+                }
+                !matched
+            });
+            if g.tiles.len() != before {
+                affected.push(gi);
+                break;
+            }
+        }
+        if let Some(title) = removed_title {
+            self.reflow_after_tile_removal(&snapshot, &affected);
+            self.snap_width_to_groups();
+            self.save_config();
+            self.set_undo_toast(format!("已取消固定「{title}」"), snapshot);
+        }
+    }
+
+    /// 打开删除分组对话框时默认的磁贴去向：优先移入上方相邻分组，其次下方，没有其他分组则保留为未命名分组
+    fn default_tile_fate(&self, group_idx: usize) -> TileFate {
+        let n = self.cfg.groups.len();
+        if group_idx > 0 {
+            TileFate::MoveTo(group_idx - 1)
+        } else if n > 1 {
+            TileFate::MoveTo(1)
+        } else {
+            TileFate::KeepUnnamed
+        }
+    }
+
+    /// 删除分组，按 `fate` 处理其中的磁贴（均支持撤销）
+    fn delete_group(&mut self, group_idx: usize, fate: TileFate) {
+        if group_idx >= self.cfg.groups.len() {
+            return;
+        }
+        let fate = match fate {
+            TileFate::MoveTo(t) if t == group_idx || t >= self.cfg.groups.len() => {
+                self.default_tile_fate(group_idx)
+            }
+            f => f,
+        };
+        let snapshot = self.cfg.groups.clone();
+        let metrics = TileMetrics::from_config(&self.cfg);
+        let avail_w = self.board_avail_width();
+        let old_canvas = layout_groups_canvas(&snapshot, avail_w, metrics, None, None);
+        // 未指定栏位的分组按索引轮流分栏，删除后索引前移会导致其换栏；先按当前位置固定栏位
+        for pg in &old_canvas.groups {
+            if let Some(g) = self.cfg.groups.get_mut(pg.group_index) {
+                if g.column.is_none() {
+                    g.column = Some(pg.column as i32);
+                }
+            }
+        }
+        let gname = group_display_name(&self.cfg.groups[group_idx]);
+        let tile_count = self.cfg.groups[group_idx].tiles.len();
+
+        let msg = if fate == TileFate::KeepUnnamed {
+            // 仅清除分组名称，磁贴与位置保持不变
+            self.cfg.groups[group_idx].name.clear();
+            format!("已删除分组「{gname}」，{tile_count} 个磁贴已保留")
+        } else {
+            let removed = self.cfg.groups.remove(group_idx);
+            let mut msg = format!("已删除「{gname}」");
+            if let TileFate::MoveTo(t) = fate {
+                // 删除后目标分组的索引（位于被删分组之后的需前移一位）
+                let target_idx = if t > group_idx { t - 1 } else { t };
+                if let Some(target) = self.cfg.groups.get_mut(target_idx) {
+                    let target_name = group_display_name(target);
+                    // 在目标分组最后一行之后按原顺序放入，不回填前面行的空缺
+                    append_tiles_after_last_row(target, removed.tiles, metrics.group_cells, metrics);
+                    if tile_count > 0 {
+                        msg = format!("已删除「{gname}」，{tile_count} 个磁贴已移至「{target_name}」");
+                    }
+                }
+            }
+            normalize_group_widths(&mut self.cfg.groups, metrics.group_cells, metrics);
+            // 被删分组空出的位置由同栏下方分组上移填补
+            let new_canvas = layout_groups_canvas(&self.cfg.groups, avail_w, metrics, None, None);
+            lift_groups_after_change(
+                &old_canvas,
+                &new_canvas,
+                &mut self.cfg.groups,
+                metrics.pitch(),
+                |i| match i.cmp(&group_idx) {
+                    std::cmp::Ordering::Less => Some(i),
+                    std::cmp::Ordering::Equal => None,
+                    std::cmp::Ordering::Greater => Some(i - 1),
+                },
+            );
+            msg
+        };
+        self.snap_width_to_groups();
+        self.save_config();
+        self.set_undo_toast(msg, snapshot);
+    }
+
+    /// 开始就地编辑分组标题
+    fn begin_edit_group(&mut self, group_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(g) = self.cfg.groups.get(group_idx) {
+            let current = g.name.clone();
+            self.editing_group = Some(group_idx);
+            self.modal = None;
+            self.popup = None;
+            self.inline_input.update(cx, |inp, cx| {
+                inp.set_placeholder("输入分组名称（可留空）", cx);
+                inp.set_text(current, true, cx);
+            });
+            let handle = self.inline_input.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+    }
+
+    /// 打开磁贴重命名或编辑参数模态框
+    fn begin_modal_input(
+        &mut self,
+        dialog: ModalDialog,
+        initial: String,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.popup = None;
+        self.editing_group = None;
+        self.modal = Some(dialog);
+        self.inline_input.update(cx, |inp, cx| {
+            inp.set_placeholder(placeholder, cx);
+            inp.set_text(initial, true, cx);
+        });
+        let handle = self.inline_input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+    }
+
+    /// 提交当前分组标题就地编辑或居中模态框输入
+    fn commit_inline_edit(&mut self, cx: &mut Context<Self>) {
+        let value = self.inline_input.read(cx).text().trim().to_string();
+        if let Some(gi) = self.editing_group.take() {
+            if let Some(g) = self.cfg.groups.get_mut(gi) {
+                g.name = value;
+                self.save_config();
+            }
+            return;
+        }
+        if let Some(modal) = self.modal.take() {
+            match modal {
+                ModalDialog::RenameTile {
+                    group_idx,
+                    tile_idx,
+                } => {
+                    if let Some(t) = self
+                        .cfg
+                        .groups
+                        .get_mut(group_idx)
+                        .and_then(|g| g.tiles.get_mut(tile_idx))
+                    {
+                        if !value.is_empty() {
+                            t.title = value;
+                            self.save_config();
+                        }
+                    }
+                }
+                ModalDialog::TileLaunchSettings { .. }
+                | ModalDialog::AddUrlOrPath
+                | ModalDialog::DeleteGroup { .. }
+                | ModalDialog::DeleteShortcut { .. } => {}
+            }
+        }
+    }
+
+    /// 打开一站式「磁贴启动设置」弹窗
+    fn open_tile_launch_settings(
+        &mut self,
+        group_idx: usize,
+        tile_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tile) = self
+            .cfg
+            .groups
+            .get(group_idx)
+            .and_then(|g| g.tiles.get(tile_idx))
+            .cloned()
+        else {
+            return;
+        };
+        self.popup = None;
+        self.editing_group = None;
+        let theme = self.theme;
+        self.form_target_input.update(cx, |inp, cx| {
+            inp.update_theme(theme);
+            inp.set_placeholder(r"文件路径 / https://网址 / shell:AppsFolder\...", cx);
+            inp.set_text(tile.target.unwrap_or_default(), false, cx);
+        });
+        self.form_args_input.update(cx, |inp, cx| {
+            inp.update_theme(theme);
+            inp.set_placeholder("可选启动参数（留空表示无参数）", cx);
+            inp.set_text(tile.arguments.unwrap_or_default(), false, cx);
+        });
+        self.form_workdir_input.update(cx, |inp, cx| {
+            inp.update_theme(theme);
+            inp.set_placeholder("留空则自动使用目标所在目录", cx);
+            inp.set_text(tile.working_directory.unwrap_or_default(), false, cx);
+        });
+        self.form_icon_input.update(cx, |inp, cx| {
+            inp.update_theme(theme);
+            inp.set_placeholder("留空使用默认图标（支持 .png / .ico / .exe）", cx);
+            inp.set_text(tile.custom_icon.unwrap_or_default(), false, cx);
+        });
+        self.modal = Some(ModalDialog::TileLaunchSettings {
+            group_idx,
+            tile_idx,
+            run_as_admin: tile.run_as_admin,
+        });
+        let handle = self.form_target_input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+    }
+
+    /// 打开空白处右键「添加网址 / 路径…」弹窗
+    fn open_add_url_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.popup = None;
+        self.editing_group = None;
+        let theme = self.theme;
+        self.form_target_input.update(cx, |inp, cx| {
+            inp.update_theme(theme);
+            inp.set_placeholder("输入网址（如 https://...）或本地文件 / 文件夹路径", cx);
+            inp.set_text("", false, cx);
+        });
+        self.form_args_input.update(cx, |inp, cx| {
+            inp.update_theme(theme);
+            inp.set_placeholder("磁贴名称（留空则自动识别域名或文件名）", cx);
+            inp.set_text("", false, cx);
+        });
+        self.modal = Some(ModalDialog::AddUrlOrPath);
+        let handle = self.form_target_input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+    }
+
+    /// 保存多字段模态表单（磁贴启动设置 / 添加网址或路径）
+    fn commit_modal_form(&mut self, cx: &mut Context<Self>) {
+        let Some(modal) = self.modal.take() else {
+            return;
+        };
+        match modal {
+            ModalDialog::TileLaunchSettings {
+                group_idx,
+                tile_idx,
+                run_as_admin,
+            } => {
+                let target_txt = self.form_target_input.read(cx).text().trim().to_string();
+                let args_txt = self.form_args_input.read(cx).text().trim().to_string();
+                let dir_txt = self.form_workdir_input.read(cx).text().trim().to_string();
+                let icon_txt = self.form_icon_input.read(cx).text().trim().to_string();
+                if target_txt.is_empty() {
+                    // 目标不可为空，保留弹窗并提示
+                    self.modal = Some(ModalDialog::TileLaunchSettings {
+                        group_idx,
+                        tile_idx,
+                        run_as_admin,
+                    });
+                    self.set_toast("启动目标不能为空");
+                    return;
+                }
+                if let Some(t) = self
+                    .cfg
+                    .groups
+                    .get_mut(group_idx)
+                    .and_then(|g| g.tiles.get_mut(tile_idx))
+                {
+                    if let Some(ref old) = t.target {
+                        self.icons.invalidate_target(old);
+                    }
+                    if let Some(ref old_i) = t.custom_icon {
+                        self.icons.invalidate_target(old_i);
+                    }
+                    t.target = Some(target_txt.clone());
+                    t.arguments = if args_txt.is_empty() {
+                        None
+                    } else {
+                        Some(args_txt)
+                    };
+                    t.working_directory = if dir_txt.is_empty() {
+                        None
+                    } else {
+                        Some(dir_txt)
+                    };
+                    t.custom_icon = if icon_txt.is_empty() {
+                        None
+                    } else {
+                        Some(icon_txt.clone())
+                    };
+                    t.run_as_admin = run_as_admin;
+                    self.icons.invalidate_target(&target_txt);
+                    if !icon_txt.is_empty() {
+                        self.icons.invalidate_target(&icon_txt);
+                    }
+                    self.save_config();
+                    self.set_toast("已保存磁贴启动设置");
+                }
+            }
+            ModalDialog::AddUrlOrPath => {
+                let target_txt = self.form_target_input.read(cx).text().trim().to_string();
+                let name_txt = self.form_args_input.read(cx).text().trim().to_string();
+                if target_txt.is_empty() {
+                    self.modal = Some(ModalDialog::AddUrlOrPath);
+                    self.set_toast("请输入网址或路径");
+                    return;
+                }
+                let final_title = if name_txt.is_empty() {
+                    guess_title_from_target(&target_txt)
+                } else {
+                    name_txt
+                };
+                let id = self.pin_app(final_title, target_txt, None);
+                self.highlight_tile_id = Some((id, Instant::now()));
+            }
+            other => {
+                self.modal = Some(other);
+            }
+        }
+    }
+
+    /// 统一启动应用/路径/网址：支持自定义工作目录、管理员提权、失败 Toast 提示与「启动后保持打开」开关
+    fn launch_app_item(
+        &mut self,
+        target: &str,
+        args: Option<&str>,
+        working_dir: Option<&str>,
+        admin: bool,
+    ) {
+        launch_with_options(
+            target,
+            args,
+            working_dir,
+            admin,
+            Some(self.event_tx.clone()),
+        );
+        if !self.cfg.keep_open_after_launch {
+            self.hide_start();
+        }
+    }
+
+    /// 启动单个磁贴对应的目标应用或内置功能
+    fn activate_tile(&mut self, tile: &Tile) {
+        match tile.kind {
+            TileKind::Clock => {
+                self.launch_app_item("ms-clock:", None, None, false);
+            }
+            TileKind::Calendar => {
+                self.launch_app_item("outlookcal:", None, None, false);
+            }
+            TileKind::System => {
+                self.launch_app_item("taskmgr.exe", None, None, false);
+            }
+            TileKind::Photos => {
+                let dir = tile
+                    .target
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(pictures_dir);
+                self.launch_app_item(&dir, None, None, false);
+            }
+            TileKind::App => {
+                if let Some(ref t) = tile.target {
+                    self.launch_app_item(
+                        t,
+                        tile.arguments.as_deref(),
+                        tile.working_directory.as_deref(),
+                        tile.run_as_admin,
+                    );
+                }
+            }
+        }
+    }
+
+    /// 磁贴画布当前可用宽度（逻辑像素）
+    fn board_avail_width(&self) -> f32 {
+        let list_w = if self.cfg.app_list_collapsed {
+            0.0
+        } else {
+            APP_LIST_WIDTH
+        };
+        (self.last_window_width - RAIL_WIDTH - list_w - 32.0).max(300.0)
+    }
+
+    /// 当前显示器工作区最多允许分配给磁贴画布的逻辑宽度（用于判断分组拖拽能否向右扩建新列）
+    fn max_board_avail_width(&self) -> f32 {
+        let cur = self.board_avail_width();
+        let Some(anchor) = self.current_anchor else {
+            return cur;
+        };
+        let list_w = if self.cfg.app_list_collapsed {
+            0.0
+        } else {
+            APP_LIST_WIDTH
+        };
+        let max_win_dip =
+            (anchor.monitor.work.width() as f32 / anchor.monitor.scale.max(0.5) as f32) - 24.0;
+        (max_win_dip - RAIL_WIDTH - list_w - 32.0).max(cur)
+    }
+
+    /// 将窗口内逻辑坐标换算为磁贴画布滚动内容坐标系 `(content_x, content_y)` 与是否在画布内
+    fn board_content_pos(&self, win_pos: (f32, f32)) -> ((f32, f32), bool) {
+        let bounds = self.tiles_scroll.bounds();
+        let offset = self.tiles_scroll.offset();
+        let ox: f32 = offset.x.into();
+        let oy: f32 = offset.y.into();
+
+        let (bx, by, bw, bh): (f32, f32, f32, f32) = if f32::from(bounds.size.width) > 10.0 {
+            (
+                bounds.origin.x.into(),
+                bounds.origin.y.into(),
+                bounds.size.width.into(),
+                bounds.size.height.into(),
+            )
+        } else {
+            let list_w = if self.cfg.app_list_collapsed {
+                0.0
+            } else {
+                APP_LIST_WIDTH
+            };
+            (
+                RAIL_WIDTH + list_w + 1.0,
+                1.0,
+                (self.last_window_width - RAIL_WIDTH - list_w - 2.0).max(200.0),
+                self.cfg.height as f32,
+            )
+        };
+
+        let in_board = win_pos.0 >= bx
+            && win_pos.0 <= bx + bw
+            && win_pos.1 >= by
+            && win_pos.1 <= by + bh;
+        // 减去 tiles-canvas-scroll 的内边距 px(20) / py(12) 以及滚动偏移（offset 为负）
+        let cx = win_pos.0 - (bx + 20.0) - ox;
+        let cy = win_pos.1 - (by + 12.0) - oy;
+        ((cx, cy), in_board)
+    }
+
+    /// 拖拽期间鼠标靠近磁贴画布上下 48px 热区时自动平滑滚动
+    fn auto_scroll_board_during_drag(&mut self) -> bool {
+        let Some(ref drag) = self.active_drag else {
+            return false;
+        };
+        let win_pos = drag.cursor_win();
+        let bounds = self.tiles_scroll.bounds();
+        let bx: f32 = bounds.origin.x.into();
+        let by: f32 = bounds.origin.y.into();
+        let bw: f32 = bounds.size.width.into();
+        let bh: f32 = bounds.size.height.into();
+        if bw < 20.0 || bh < 60.0 || win_pos.0 < bx || win_pos.0 > bx + bw {
+            return false;
+        }
+        let local_y = win_pos.1 - by;
+        let zone = 48.0;
+        let delta = if local_y < zone && local_y > -zone {
+            8.0
+        } else if local_y > bh - zone && local_y < bh + zone {
+            -8.0
+        } else {
+            0.0
+        };
+        if delta == 0.0 {
+            return false;
+        }
+        let cur = self.tiles_scroll.offset();
+        let max_off = self.tiles_scroll.max_offset();
+        let cur_y: f32 = cur.y.into();
+        let max_y: f32 = max_off.y.into();
+        let next_y = (cur_y + delta).clamp(-max_y.max(0.0), 0.0);
+        if (next_y - cur_y).abs() < 0.5 {
+            return false;
+        }
+        self.tiles_scroll.set_offset(point(cur.x, px(next_y)));
+        let (cpos, in_board) = self.board_content_pos(win_pos);
+        let avail_w = self.board_avail_width();
+        let max_avail_w = self.max_board_avail_width();
+        let metrics = TileMetrics::from_config(&self.cfg);
+        if let Some(ref mut d) = self.active_drag {
+            let _ = update_drag(
+                d,
+                &mut self.cfg,
+                avail_w,
+                max_avail_w,
+                metrics,
+                cpos,
+                in_board,
+                false,
+            );
+        }
+        true
+    }
+
+    /// 提交当前拖拽并保存配置
+    fn commit_active_drag(&mut self) {
+        let Some(mut drag) = self.active_drag.take() else {
+            return;
+        };
+        let win_pos = drag.cursor_win();
+        let (cpos, in_board) = self.board_content_pos(win_pos);
+        let avail_w = self.board_avail_width();
+        let max_avail_w = self.max_board_avail_width();
+        let metrics = TileMetrics::from_config(&self.cfg);
+
+        // 松手瞬间补跑一次 dropping=true：
+        // - 磁贴在空白区未满 350ms 时松手立即建组
+        // - 分组拖到最右缘（哪怕鼠标已移出窗口右缘外）未满 250ms 时松手立即新建分组列
+        let is_group_drag = matches!(drag, ActiveDrag::Group(_));
+        if in_board || is_group_drag {
+            let _ = update_drag(
+                &mut drag,
+                &mut self.cfg,
+                avail_w,
+                max_avail_w,
+                metrics,
+                cpos,
+                in_board,
+                true,
+            );
+        }
+        let committed = match &drag {
+            ActiveDrag::Tile(d) if d.is_new => in_board,
+            _ => true,
+        };
+        // 若松手瞬间新建了分组列或加宽了分组，先扩宽窗口与 last_window_width，
+        // 避免 finish_drag 用旧宽度布局时把新列夹回原最后一栏。
+        if committed {
+            self.ensure_width_for_groups();
+        }
+        let final_avail_w = self.board_avail_width();
+        if let Some(msg) = finish_drag(drag, &mut self.cfg, final_avail_w, metrics, committed) {
+            self.set_toast(msg);
+        }
+        // 松手后把窗口宽度精准贴齐到最右侧有分组的那一栏（如 4 格拖回 3 格或空列收回后立即还原）
+        if committed {
+            self.snap_width_to_groups();
+        }
+        self.save_config();
+    }
+
+    /// 计算刚好容纳当前所有自然分组栏所需的展开态窗口宽度（DIP，含左侧栏与展开态应用列表）
+    fn required_expanded_width(&self) -> f64 {
+        let metrics = TileMetrics::from_config(&self.cfg);
+        let default_col_w = metrics.group_column_width(metrics.group_cells);
+        let max_col = self
+            .cfg
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| g.column.map(|c| c.max(0) as usize).unwrap_or(i))
+            .max()
+            .unwrap_or(0);
+        let mut col_w = vec![default_col_w; max_col + 1];
+        for (i, g) in self.cfg.groups.iter().enumerate() {
+            let c = g.column.map(|v| v.max(0) as usize).unwrap_or(i).min(max_col);
+            let w = metrics.group_column_width(g.effective_cells(metrics.group_cells));
+            col_w[c] = col_w[c].max(w);
+        }
+        let needed_board: f64 = col_w.iter().map(|&w| w as f64).sum();
+        (RAIL_WIDTH as f64 + APP_LIST_WIDTH as f64 + 32.0 + needed_board)
+            .ceil()
+            .max(MIN_WIN_WIDTH)
+    }
+
+    /// 将当前窗口调整到指定展开态宽度（自动限宽在当前显示器工作区内并排队 Win32 Resize）
+    fn apply_expanded_width(&mut self, new_expanded_w: f64) {
+        let (Some(hwnd), Some(anchor)) = (self.hwnd, self.current_anchor) else {
+            self.cfg.width = new_expanded_w.max(MIN_WIN_WIDTH);
+            return;
+        };
+        let list_extra = if self.cfg.app_list_collapsed {
+            APP_LIST_WIDTH as f64
+        } else {
+            0.0
+        };
+        let max_screen_dip =
+            (anchor.monitor.work.width() as f64 / anchor.monitor.scale.max(0.5)) - 24.0;
+        let clamped_expanded = new_expanded_w.clamp(MIN_WIN_WIDTH, max_screen_dip + list_extra);
+        if (self.cfg.width - clamped_expanded).abs() < 1.0 {
+            return;
+        }
+        self.cfg.width = clamped_expanded;
+        let rect = compute_window_rect(&self.cfg, anchor, self.effective_dip_width());
+        self.last_window_width = (rect.width() as f64 / anchor.monitor.scale.max(0.5)) as f32;
+        self.pending_win_op = Some(PendingWinOp::Resize {
+            hwnd,
+            rect,
+            scale: anchor.monitor.scale,
+            win11_round: self.theme.win11_round,
+        });
+    }
+
+    /// 检查分组加宽后窗口宽度是否足够容纳当前自然栏数；若不够且屏幕放得下则自动加宽窗口
+    fn ensure_width_for_groups(&mut self) {
+        let needed = self.required_expanded_width();
+        if needed > self.cfg.width + 2.0 {
+            self.apply_expanded_width(needed);
+        }
+    }
+
+    /// 将窗口宽度精准吸附到当前所有分组栏的实际总宽度（加宽收回 / 拖拽松手 / 删除后调用）
+    fn snap_width_to_groups(&mut self) {
+        let target = self.required_expanded_width();
+        let delta = self.cfg.width - target;
+        if (0.0..1.0).contains(&delta) {
+            return;
+        }
+        self.apply_expanded_width(target);
+    }
+
+    /// 取消当前拖拽并完整回滚所有磁贴与分组位置
+    fn cancel_active_drag(&mut self) {
+        self.pending_drag = None;
+        if let Some(drag) = self.active_drag.take() {
+            let avail_w = self.board_avail_width();
+            let metrics = TileMetrics::from_config(&self.cfg);
+            let old_w = self.cfg.width;
+            let _ = finish_drag(drag, &mut self.cfg, avail_w, metrics, false);
+            if (self.cfg.width - old_w).abs() > 1.0 {
+                if let (Some(hwnd), Some(anchor)) = (self.hwnd, self.current_anchor) {
+                    let rect = compute_window_rect(&self.cfg, anchor, self.effective_dip_width());
+                    self.last_window_width =
+                        (rect.width() as f64 / anchor.monitor.scale.max(0.5)) as f32;
+                    self.pending_win_op = Some(PendingWinOp::Resize {
+                        hwnd,
+                        rect,
+                        scale: anchor.monitor.scale,
+                        win11_round: self.theme.win11_round,
+                    });
+                }
+            }
+        }
+    }
+
+    /// 根容器鼠标移动处理：驱动待拖拽越阈值启动与实时重排
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pos: (f32, f32) = (event.position.x.into(), event.position.y.into());
+
+        // 1. 若有待拖拽且左键已越过 5px 阈值，升级为正式实时拖拽
+        if self.active_drag.is_none() {
+            if let Some(ref pend) = self.pending_drag {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    self.pending_drag = None;
+                    return;
+                }
+                if pend.moved_enough(pos) {
+                    let pending = self.pending_drag.take().unwrap();
+                    let avail_w = self.board_avail_width();
+                    let metrics = TileMetrics::from_config(&self.cfg);
+                    self.popup = None;
+                    self.editing_group = None;
+                    self.hovered_tile = None;
+                    if let Some(mut drag) = start_drag(pending, pos, &mut self.cfg, avail_w, metrics)
+                    {
+                        let (cpos, in_board) = self.board_content_pos(pos);
+                        let max_avail_w = self.max_board_avail_width();
+                        let _ = update_drag(
+                            &mut drag,
+                            &mut self.cfg,
+                            avail_w,
+                            max_avail_w,
+                            metrics,
+                            cpos,
+                            in_board,
+                            false,
+                        );
+                        self.active_drag = Some(drag);
+                        cx.notify();
+                    }
+                }
+                return;
+            }
+            return;
+        }
+
+        // 2. 正式拖拽中：更新幽灵坐标并实时重排占位；若分组扩建新列则同步扩宽，若加宽收回则同步缩回窗口
+        let (cpos, in_board) = self.board_content_pos(pos);
+        let avail_w = self.board_avail_width();
+        let max_avail_w = self.max_board_avail_width();
+        let metrics = TileMetrics::from_config(&self.cfg);
+        let old_cells: Vec<Option<i32>> = self.cfg.groups.iter().map(|g| g.cells).collect();
+        let mut need_snap = false;
+        let mut need_expand = false;
+        if let Some(ref mut drag) = self.active_drag {
+            drag.set_cursor_win(pos);
+            if update_drag(
+                drag,
+                &mut self.cfg,
+                avail_w,
+                max_avail_w,
+                metrics,
+                cpos,
+                in_board,
+                false,
+            ) {
+                let new_cells: Vec<Option<i32>> =
+                    self.cfg.groups.iter().map(|g| g.cells).collect();
+                if new_cells != old_cells {
+                    need_snap = true;
+                } else {
+                    need_expand = true;
+                }
+            }
+        }
+        if need_snap {
+            self.snap_width_to_groups();
+        } else if need_expand {
+            self.ensure_width_for_groups();
+        }
+        cx.notify();
+    }
+
+    /// 根容器鼠标左键松开处理：结束正式拖拽或触发待拖拽的单击行为
+    fn on_mouse_up_left(
+        &mut self,
+        _event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_drag.is_some() {
+            self.commit_active_drag();
+            cx.notify();
+            return;
+        }
+        // 未越过拖拽阈值 → 当作普通单击执行
+        if let Some(pend) = self.pending_drag.take() {
+            match pend {
+                PendingDrag::Tile {
+                    group_idx,
+                    tile_idx,
+                    ..
+                } => {
+                    if let Some(tile) = self
+                        .cfg
+                        .groups
+                        .get(group_idx)
+                        .and_then(|g| g.tiles.get(tile_idx))
+                        .cloned()
+                    {
+                        self.activate_tile(&tile);
+                    }
+                    cx.notify();
+                }
+                PendingDrag::App { target, .. } => {
+                    self.launch_app_item(&target, None, None, false);
+                    cx.notify();
+                }
+                PendingDrag::Group { group_idx, .. } => {
+                    self.begin_edit_group(group_idx, window, cx);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// 构造应用列表展平行
+    fn build_app_rows(&self) -> Vec<ListRow> {
+        let mut rows = Vec::new();
+        if !self.search_query.trim().is_empty() {
+            for app in &self.catalog.all_apps {
+                if matches_query(app, &self.search_query) {
+                    if let Some(target) = &app.target {
+                        rows.push(ListRow::App {
+                            name: app.name.clone(),
+                            target: target.clone(),
+                            indented: false,
+                            pinned: self.is_target_pinned(target),
+                        });
+                    }
+                }
+            }
+            return rows;
+        }
+
+        let mut last_letter = String::new();
+        for node in &self.catalog.roots {
+            if node.letter != last_letter {
+                last_letter = node.letter.clone();
+                rows.push(ListRow::Header(last_letter.clone()));
+            }
+            match node.kind {
+                AppNodeKind::Folder => {
+                    let expanded = self.expanded_folders.contains(&node.name);
+                    rows.push(ListRow::Folder {
+                        name: node.name.clone(),
+                        target: node.target.clone(),
+                        expanded,
+                    });
+                    if expanded {
+                        for child in &node.children {
+                            if let Some(target) = &child.target {
+                                rows.push(ListRow::App {
+                                    name: child.name.clone(),
+                                    target: target.clone(),
+                                    indented: true,
+                                    pinned: self.is_target_pinned(target),
+                                });
+                            }
+                        }
+                    }
+                }
+                AppNodeKind::App => {
+                    if let Some(target) = &node.target {
+                        rows.push(ListRow::App {
+                            name: node.name.clone(),
+                            target: target.clone(),
+                            indented: false,
+                            pinned: self.is_target_pinned(target),
+                        });
+                    }
+                }
+                AppNodeKind::Header => {}
+            }
+        }
+        rows
+    }
+
+    /// 点击字母网格后将应用列表滚动到目标字母分组顶部
+    fn jump_to_letter(&mut self, letter: &str) {
+        self.letter_overlay = false;
+        let rows = self.build_app_rows();
+        if let Some(pos) = rows
+            .iter()
+            .position(|r| matches!(r, ListRow::Header(l) if l == letter))
+        {
+            self.app_scroll.scroll_to_top_of_item(pos);
+        }
+    }
+
+    /// 根容器兜底按键处理（Esc 逐层关闭/取消拖拽，应用列表折叠时打字自动展开搜索）
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key.as_str() == "escape" {
+            if self.active_drag.is_some() || self.pending_drag.is_some() {
+                self.cancel_active_drag();
+            } else if self.modal.is_some() {
+                self.modal = None;
+            } else if self.editing_group.is_some() {
+                self.editing_group = None;
+            } else if self.letter_overlay {
+                self.letter_overlay = false;
+            } else if self.popup.is_some() {
+                self.popup = None;
+            } else if !self.keep_open {
+                self.hide_start();
+            }
+            cx.notify();
+            return;
+        }
+        // 弹窗或分组重命名中不抢焦点
+        if self.modal.is_some() || self.editing_group.is_some() {
+            return;
+        }
+        // 应用列表收起时打字自动展开并把焦点交给搜索框
+        if self.cfg.app_list_collapsed
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+        {
+            if let Some(ch) = &event.keystroke.key_char {
+                if !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
+                    self.cfg.app_list_collapsed = false;
+                    let handle = self.search_input.read(cx).focus_handle(cx);
+                    window.focus(&handle, cx);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn filtered_apps(&self) -> Vec<&AppNode> {
+        self.catalog
+            .all_apps
+            .iter()
+            .filter(|a| matches_query(a, &self.search_query))
+            .collect()
+    }
+
+    /// 启动窗口某边缘/角的拖拽缩放会话
+    fn begin_resize(&mut self, dir: ResizeDir) {
+        let (Some(hwnd), Some(anchor), Some(start_cursor)) =
+            (self.hwnd, self.current_anchor, cursor_pos())
+        else {
+            return;
+        };
+        let Some(start_rect) = window_fx::window_rect(hwnd) else {
+            return;
+        };
+        self.popup = None;
+        self.resize_session = Some(ResizeSession {
+            dir,
+            start_cursor,
+            start_rect,
+            anchor,
+        });
+    }
+
+    // ==================== 渲染背景图片层 ====================
+
+    fn render_background_image(&self) -> Option<AnyElement> {
+        let decoded = self.live.background_image()?;
+        let opacity = self.cfg.background_image_opacity.clamp(0.0, 1.0) as f32;
+        if opacity <= 0.005 {
+            return None;
+        }
+        let fit_mode = self.cfg.background_image_fit.as_str();
+        if fit_mode == "Tile" {
+            // 平铺模式：按图片像素宽铺满背景（限制行列上限确保性能）
+            let tw = (decoded.width as f32).clamp(48.0, 640.0);
+            let th = (decoded.height as f32).clamp(48.0, 640.0);
+            let cols = ((self.last_window_width / tw).ceil() as usize).clamp(1, 20);
+            let rows = ((self.cfg.height as f32 / th).ceil() as usize).clamp(1, 20);
+            let mut grid = div()
+                .absolute()
+                .inset_0()
+                .overflow_hidden()
+                .opacity(opacity)
+                .flex()
+                .flex_col();
+            for _ in 0..rows {
+                let mut row_el = div().flex().flex_row().flex_shrink_0();
+                for _ in 0..cols {
+                    row_el = row_el.child(
+                        img(ImageSource::Render(Arc::clone(&decoded.image)))
+                            .w(px(tw))
+                            .h(px(th))
+                            .flex_shrink_0(),
+                    );
+                }
+                grid = grid.child(row_el);
+            }
+            return Some(grid.into_any_element());
+        }
+
+        let object_fit = match fit_mode {
+            "Fit" => ObjectFit::Contain,
+            "Stretch" => ObjectFit::Fill,
+            "Center" => ObjectFit::None,
+            _ => ObjectFit::Cover, // Fill
+        };
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .overflow_hidden()
+                .opacity(opacity)
+                .child(
+                    img(ImageSource::Render(Arc::clone(&decoded.image)))
+                        .size_full()
+                        .object_fit(object_fit),
+                )
+                .into_any_element(),
+        )
+    }
+
+    // ==================== 渲染子区域 ====================
+
+    fn render_rail(&self, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let user_dir = user_profile_dir();
+        let docs_dir = documents_dir();
+        let pics_dir = pictures_dir();
+        let tip_delay = Duration::from_millis(250);
+
+        let mut bottom = div().flex().flex_col().items_center().gap(px(4.0));
+
+        if self.cfg.rail_user {
+            let p = user_dir.clone();
+            bottom = bottom.child(
+                div()
+                    .id("rail-user")
+                    .w(px(36.0))
+                    .h(px(36.0))
+                    .rounded(px(t.item_radius))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.hover_fill))
+                    .tooltip_show_delay(tip_delay)
+                    .tooltip(build_tooltip("用户文件夹", t))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        launch(&p, None, false);
+                        this.hide_start();
+                        cx.notify();
+                    }))
+                    .child(fluent_icon("\u{E77B}", 16.0, t.fg)),
+            );
+        }
+        if self.cfg.rail_docs {
+            let p = docs_dir.clone();
+            bottom = bottom.child(
+                div()
+                    .id("rail-docs")
+                    .w(px(36.0))
+                    .h(px(36.0))
+                    .rounded(px(t.item_radius))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.hover_fill))
+                    .tooltip_show_delay(tip_delay)
+                    .tooltip(build_tooltip("文档", t))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        launch(&p, None, false);
+                        this.hide_start();
+                        cx.notify();
+                    }))
+                    .child(fluent_icon("\u{E8A5}", 16.0, t.fg)),
+            );
+        }
+        if self.cfg.rail_pics {
+            let p = pics_dir.clone();
+            bottom = bottom.child(
+                div()
+                    .id("rail-pics")
+                    .w(px(36.0))
+                    .h(px(36.0))
+                    .rounded(px(t.item_radius))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.hover_fill))
+                    .tooltip_show_delay(tip_delay)
+                    .tooltip(build_tooltip("图片", t))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        launch(&p, None, false);
+                        this.hide_start();
+                        cx.notify();
+                    }))
+                    .child(fluent_icon("\u{EB9F}", 16.0, t.fg)),
+            );
+        }
+        if self.cfg.rail_settings {
+            bottom = bottom.child(
+                div()
+                    .id("rail-settings")
+                    .w(px(36.0))
+                    .h(px(36.0))
+                    .rounded(px(t.item_radius))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.hover_fill))
+                    .tooltip_show_delay(tip_delay)
+                    .tooltip(build_tooltip("Windows 设置", t))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        launch("ms-settings:", None, false);
+                        this.hide_start();
+                        cx.notify();
+                    }))
+                    .child(fluent_icon("\u{E713}", 16.0, t.fg)),
+            );
+        }
+        // 电源按钮（始终显示）
+        bottom = bottom.child(
+            div()
+                .id("rail-power")
+                .w(px(36.0))
+                .h(px(36.0))
+                .rounded(px(t.item_radius))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.hover_fill))
+                .tooltip_show_delay(tip_delay)
+                .tooltip(build_tooltip("电源", t))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.popup = match this.popup {
+                        Some(PopupMenu::Power) => None,
+                        _ => Some(PopupMenu::Power),
+                    };
+                    cx.notify();
+                }))
+                .child(fluent_icon("\u{E7E8}", 16.0, t.fg)),
+        );
+
+        let toggle_tip = if self.cfg.app_list_collapsed {
+            "展开所有应用"
+        } else {
+            "收起所有应用"
+        };
+
+        div()
+            .w(px(RAIL_WIDTH))
+            .h_full()
+            .bg(t.rail_bg)
+            .py(px(10.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .id("rail-toggle-list")
+                    .w(px(36.0))
+                    .h(px(36.0))
+                    .rounded(px(t.item_radius))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.hover_fill))
+                    .tooltip_show_delay(tip_delay)
+                    .tooltip(build_tooltip(toggle_tip, t))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cfg.app_list_collapsed = !this.cfg.app_list_collapsed;
+                        this.save_config();
+                        if let (Some(hwnd), Some(anchor)) = (this.hwnd, this.current_anchor) {
+                            let rect = compute_window_rect(
+                                &this.cfg,
+                                anchor,
+                                this.effective_dip_width(),
+                            );
+                            this.last_window_width =
+                                (rect.width() as f64 / anchor.monitor.scale.max(0.5)) as f32;
+                            this.pending_win_op = Some(PendingWinOp::Resize {
+                                hwnd,
+                                rect,
+                                scale: anchor.monitor.scale,
+                                win11_round: this.theme.win11_round,
+                            });
+                        }
+                        cx.notify();
+                    }))
+                    .child(fluent_icon("\u{E700}", 16.0, t.fg)),
+            )
+            .child(bottom)
+    }
+
+    fn render_app_list(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let rows = self.build_app_rows();
+        let is_searching = !self.search_query.trim().is_empty();
+        let search_focused = self.search_input.read(cx).focus_handle(cx).is_focused(window);
+
+        // 搜索栏（原生 EntityInputHandler 支持 Windows 中文 IME、光标、选区与剪贴板）
+        let search_bar = div()
+            .id("search-bar-box")
+            .mx(px(12.0))
+            .mt(px(14.0))
+            .mb(px(10.0))
+            .px(px(11.0))
+            .h(px(36.0))
+            .rounded(px(if t.win11_round { 6.0 } else { 2.0 }))
+            .bg(t.field_bg)
+            .border_1()
+            .border_color(if search_focused { t.accent } else { t.field_border })
+            .flex()
+            .items_center()
+            .gap(px(9.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    let handle = this.search_input.read(cx).focus_handle(cx);
+                    window.focus(&handle, cx);
+                    cx.notify();
+                }),
+            )
+            .child(fluent_icon("\u{E721}", 14.0, t.fg_muted))
+            .child(self.search_input.clone())
+            .when(!self.search_input.read(cx).is_empty(), |el| {
+                el.child(
+                    div()
+                        .id("clear-search")
+                        .px(px(4.0))
+                        .cursor_pointer()
+                        .tooltip_show_delay(Duration::from_millis(250))
+                        .tooltip(build_tooltip("清空搜索", t))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.search_input.update(cx, |inp, cx| inp.clear(cx));
+                            let handle = this.search_input.read(cx).focus_handle(cx);
+                            window.focus(&handle, cx);
+                            cx.notify();
+                        }))
+                        .child(fluent_icon("\u{E711}", 12.0, t.fg_muted)),
+                )
+            });
+
+        let section_caption = div()
+            .px(px(18.0))
+            .pt(px(2.0))
+            .pb(px(6.0))
+            .text_size(px(12.5))
+            .text_color(t.fg_muted)
+            .child(if is_searching { "搜索结果" } else { "所有应用" });
+
+        // 收集当前存在的字母分组，供字母快速跳转面板启用/灰显判断
+        let mut present_letters: HashSet<String> = HashSet::new();
+        let mut list_content = div()
+            .id("app-list-scroll")
+            .track_scroll(&self.app_scroll)
+            .flex_1()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .px(px(8.0))
+            .pb(px(12.0))
+            .gap(px(2.0));
+
+        for (idx, row) in rows.into_iter().enumerate() {
+            match row {
+                ListRow::Header(letter) => {
+                    present_letters.insert(letter.clone());
+                    list_content = list_content.child(
+                        div()
+                            .id(SharedString::from(format!("letter-hdr-{idx}")))
+                            .h(px(34.0))
+                            .px(px(10.0))
+                            .mt(px(6.0))
+                            .rounded(px(t.item_radius))
+                            .flex()
+                            .items_center()
+                            .text_size(px(14.0))
+                            .text_color(t.fg)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(t.hover_fill))
+                            .tooltip_show_delay(Duration::from_millis(350))
+                            .tooltip(build_tooltip("点击按首字母快速跳转", t))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.letter_overlay = true;
+                                cx.notify();
+                            }))
+                            .child(letter),
+                    );
+                }
+                ListRow::Folder {
+                    name,
+                    target,
+                    expanded,
+                } => {
+                    let fname = name.clone();
+                    let folder_icon_img = target
+                        .as_deref()
+                        .and_then(|p| self.icons.get_or_request(p, 64, false));
+                    // 图标外框固定 28×28 居中承载 26×26 图标，确保文件夹与应用文字左侧严格对齐
+                    let folder_icon_el: AnyElement = if let Some(ri) = folder_icon_img {
+                        div()
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(img(ImageSource::Render(ri)).w(px(26.0)).h(px(26.0)))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(fluent_icon("\u{E8B7}", 21.0, t.fg_muted))
+                            .into_any_element()
+                    };
+
+                    list_content = list_content.child(
+                        div()
+                            .id(SharedString::from(format!("folder-{idx}")))
+                            .h(px(40.0))
+                            .px(px(10.0))
+                            .rounded(px(t.item_radius))
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(t.hover_fill))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.expanded_folders.remove(&fname) {
+                                    this.expanded_folders.insert(fname.clone());
+                                }
+                                cx.notify();
+                            }))
+                            .child(folder_icon_el)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(14.0))
+                                    .text_color(t.fg)
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .child(fluent_icon(
+                                        if expanded { "\u{E70E}" } else { "\u{E70D}" },
+                                        11.5,
+                                        t.fg_muted,
+                                    )),
+                            ),
+                    );
+                }
+                ListRow::App {
+                    name,
+                    target,
+                    indented,
+                    pinned,
+                } => {
+                    let icon_img = self.icons.get_or_request(&target, 64, is_searching);
+                    let is_selected = is_searching && idx == self.selected_search_idx;
+                    let drag_name = name.clone();
+                    let drag_target = target.clone();
+                    let menu_name = name.clone();
+                    let menu_target = target.clone();
+
+                    let icon_el: AnyElement = if let Some(ri) = icon_img {
+                        div()
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(img(ImageSource::Render(ri)).w(px(26.0)).h(px(26.0)))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .flex_shrink_0()
+                            .rounded(px(4.0))
+                            .bg(t.hover_fill)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(fluent_icon("\u{E7C3}", 15.0, t.fg_muted))
+                            .into_any_element()
+                    };
+
+                    list_content = list_content.child(
+                        div()
+                            .id(SharedString::from(format!("app-{idx}")))
+                            .h(px(40.0))
+                            .pl(px(if indented { 28.0 } else { 10.0 }))
+                            .pr(px(10.0))
+                            .rounded(px(t.item_radius))
+                            .bg(if is_selected {
+                                t.selected_fill
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(t.hover_fill))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    let pos: (f32, f32) =
+                                        (ev.position.x.into(), ev.position.y.into());
+                                    this.pending_drag = Some(PendingDrag::App {
+                                        name: drag_name.clone(),
+                                        target: drag_target.clone(),
+                                        already_pinned: pinned,
+                                        start_pos: pos,
+                                    });
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    this.popup = Some(PopupMenu::App {
+                                        name: menu_name.clone(),
+                                        target: menu_target.clone(),
+                                        pos: ev.position,
+                                    });
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(icon_el)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(14.0))
+                                    .text_color(t.fg)
+                                    .child(name),
+                            )
+                            .when(pinned, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .child(fluent_icon("\u{E840}", 12.0, t.fg_muted)),
+                                )
+                            }),
+                    );
+                }
+            }
+        }
+
+        // 字母快速跳转浮层（覆盖应用列表区，`.occlude()` 防穿透）
+        let letter_panel = if self.letter_overlay && !is_searching {
+            let mut letters: Vec<String> = vec!["#".to_string()];
+            for ch in 'A'..='Z' {
+                letters.push(ch.to_string());
+            }
+            let mut grid = div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .gap(px(8.0))
+                .p(px(14.0));
+            for lt in letters {
+                let enabled = present_letters.contains(&lt);
+                let target_lt = lt.clone();
+                let cell = div()
+                    .id(SharedString::from(format!("jump-lt-{lt}")))
+                    .w(px(58.0))
+                    .h(px(48.0))
+                    .rounded(px(t.item_radius))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(18.0))
+                    .text_color(if enabled { t.fg } else { t.fg_muted })
+                    .opacity(if enabled { 1.0 } else { 0.35 })
+                    .when(enabled, |el| {
+                        el.cursor_pointer()
+                            .hover(move |s| s.bg(t.accent).text_color(rgba(0xFFFFFFFF)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.jump_to_letter(&target_lt);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }))
+                    })
+                    .child(lt);
+                grid = grid.child(cell);
+            }
+
+            Some(
+                div()
+                    .id("letter-jump-overlay")
+                    .absolute()
+                    .top(px(60.0))
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .bg(t.menu_bg)
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.letter_overlay = false;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+                    .child(grid),
+            )
+        } else {
+            None
+        };
+
+        div()
+            .relative()
+            .w(px(APP_LIST_WIDTH))
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(search_bar)
+            .child(section_caption)
+            .child(list_content)
+            .when_some(letter_panel, |el, panel| el.child(panel))
+    }
+
+    fn render_tiles_canvas(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let metrics = TileMetrics::from_config(&self.cfg);
+        let avail_w = self.board_avail_width();
+        let drag_tile_hint = self
+            .active_drag
+            .as_ref()
+            .and_then(|d| d.tile_layout_hint(&self.cfg));
+        let drag_group_hint = self
+            .active_drag
+            .as_ref()
+            .and_then(|d| d.group_layout_hint());
+        let canvas = layout_groups_canvas(
+            &self.cfg.groups,
+            avail_w,
+            metrics,
+            drag_tile_hint,
+            drag_group_hint,
+        );
+
+        let now = chrono::Local::now();
+        let weekday_str = weekday_zh(now.weekday());
+        let sys = self.live.sys;
+
+        let hold_h = self
+            .active_drag
+            .as_ref()
+            .map(|d| d.hold_height())
+            .unwrap_or(0.0);
+
+        let dragging_tile_id: Option<&str> = match self.active_drag.as_ref() {
+            Some(ActiveDrag::Tile(d)) if !d.already_pinned => Some(d.tile_id.as_str()),
+            _ => None,
+        };
+        let dragging_group_idx: Option<usize> = match self.active_drag.as_ref() {
+            Some(ActiveDrag::Group(d)) => Some(d.group_idx),
+            _ => None,
+        };
+
+        let mut container = div()
+            .relative()
+            .w(px(canvas.total_width))
+            .h(px(canvas.total_height.max(hold_h) + 24.0));
+
+        for pg in &canvas.groups {
+            let gi = pg.group_index;
+            let group = &self.cfg.groups[gi];
+            let is_editing = self.editing_group == Some(gi);
+            let is_group_hovered = self.hovered_group == Some(gi) && self.active_drag.is_none();
+
+            // 正在拖动该分组时，原/目标位置渲染同尺寸的柔和加深占位框
+            if dragging_group_idx == Some(gi) {
+                container = container.child(
+                    div()
+                        .absolute()
+                        .left(px(pg.x))
+                        .top(px(pg.y))
+                        .w(px(pg.width))
+                        .h(px(pg.height))
+                        .rounded(px(if t.win11_round { 8.0 } else { 0.0 }))
+                        .bg(t.drop_fill)
+                        .border_2()
+                        .border_color(t.accent),
+                );
+                continue;
+            }
+
+            let pg_x = pg.x;
+            let pg_y = pg.y;
+
+            // 分组标题栏：单击就地编辑，按住拖动 5px 以上进入整组实时拖拽
+            let header = div()
+                .id(SharedString::from(format!("group-hdr-{gi}")))
+                .h(px(TileMetrics::GROUP_HEADER_HEIGHT))
+                .pb(px(6.0))
+                .px(px(2.0))
+                .flex()
+                .items_end()
+                .justify_between()
+                .gap(px(4.0))
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if this.active_drag.is_some() {
+                        return;
+                    }
+                    if *hovered {
+                        if this.hovered_group != Some(gi) {
+                            this.hovered_group = Some(gi);
+                            cx.notify();
+                        }
+                    } else if this.hovered_group == Some(gi) {
+                        this.hovered_group = None;
+                        cx.notify();
+                    }
+                }))
+                .when(!is_editing, |el| {
+                    el.cursor_grab().on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            if this.editing_group.is_some() {
+                                this.commit_inline_edit(cx);
+                            }
+                            let win_pos: (f32, f32) =
+                                (ev.position.x.into(), ev.position.y.into());
+                            let (cpos, _) = this.board_content_pos(win_pos);
+                            let grab = (
+                                (cpos.0 - pg_x).clamp(8.0, 260.0),
+                                (cpos.1 - pg_y).clamp(4.0, TileMetrics::GROUP_HEADER_HEIGHT),
+                            );
+                            this.pending_drag = Some(PendingDrag::Group {
+                                group_idx: gi,
+                                start_pos: win_pos,
+                                grab_offset: grab,
+                            });
+                            cx.stop_propagation();
+                        }),
+                    )
+                })
+                .child(if is_editing {
+                    div()
+                        .flex_1()
+                        .h(px(26.0))
+                        .px(px(6.0))
+                        .rounded(px(4.0))
+                        .bg(t.field_bg)
+                        .border_1()
+                        .border_color(t.accent)
+                        .flex()
+                        .items_center()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(self.inline_input.clone())
+                        .into_any_element()
+                } else {
+                    div()
+                        .id(SharedString::from(format!("group-title-{gi}")))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h(px(24.0))
+                        .flex()
+                        .items_center()
+                        .when(!group.name.trim().is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(13.0))
+                                    .text_color(t.fg)
+                                    .child(group.name.clone()),
+                            )
+                        })
+                        .when(group.name.trim().is_empty() && is_group_hovered, |el| {
+                            el.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(t.fg_muted)
+                                    .child("点击命名或按住拖动分组…"),
+                            )
+                        })
+                        .into_any_element()
+                })
+                .when(is_group_hovered && !is_editing, |el| {
+                    let has_tiles = !group.tiles.is_empty();
+                    el.child(
+                        div()
+                            .id(SharedString::from(format!("group-del-{gi}")))
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(t.item_radius))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(t.hover_fill))
+                            .tooltip_show_delay(Duration::from_millis(250))
+                            .tooltip(build_tooltip("删除分组", t))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if has_tiles {
+                                    this.modal = Some(ModalDialog::DeleteGroup {
+                                        group_idx: gi,
+                                        fate: this.default_tile_fate(gi),
+                                    });
+                                } else {
+                                    this.delete_group(gi, TileFate::Delete);
+                                }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }))
+                            .child(fluent_icon("\u{E74D}", 11.0, t.fg_muted)),
+                    )
+                });
+
+            // 分组内磁贴网格画布（继续支持从外部资源管理器直接拖入文件/文件夹）
+            let mut grid = div()
+                .id(SharedString::from(format!("group-grid-{gi}")))
+                .relative()
+                .w(px(pg.tile_layout.width))
+                .h(px(pg.tile_layout.height.max(metrics.pitch() * 2.0)))
+                .drag_over::<ExternalPaths>(move |s, _, _, _| {
+                    s.bg(t.drop_fill).rounded(px(t.tile_radius))
+                })
+                .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                    this.pin_external_paths(paths.paths(), Some(gi));
+                    cx.stop_propagation();
+                    cx.notify();
+                }));
+
+            for pt in &pg.tile_layout.tiles {
+                let ti = pt.tile_index;
+                let tile = &group.tiles[ti];
+                let is_drag_slot = dragging_tile_id == Some(tile.id.as_str());
+
+                // 被拖动磁贴在当前目标槽位渲染柔和加深占位框（真实外观由顶层幽灵紧跟鼠标）
+                if is_drag_slot {
+                    grid = grid.child(
+                        div()
+                            .id(SharedString::from(format!("tile-slot-{gi}-{ti}")))
+                            .absolute()
+                            .left(px(pt.x))
+                            .top(px(pt.y))
+                            .w(px(pt.width))
+                            .h(px(pt.height))
+                            .rounded(px(t.tile_radius))
+                            .bg(t.drop_fill)
+                            .border_2()
+                            .border_color(t.accent),
+                    );
+                    continue;
+                }
+
+                let (tile_bg, tile_fg) = t.tile_colors(&self.cfg, tile.color.as_deref());
+                let show_title = metrics.show_titles
+                    && tile.show_title
+                    && tile.size != TileSize::Small;
+                let icon_px = metrics.icon_size(tile.size);
+                let is_hovered =
+                    self.hovered_tile == Some((gi, ti)) && self.active_drag.is_none();
+                let is_highlighted = self
+                    .highlight_tile_id
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &tile.id);
+
+                let pt_x = pt.x;
+                let pt_y = pt.y;
+                let pt_w = pt.width;
+                let pt_h = pt.height;
+
+                // 磁贴内部内容：完整支持 4 种动态磁贴（时钟/日历/系统监视/照片轮播）+ Fill/Stacked 布局
+                let body: AnyElement = match tile.kind {
+                    TileKind::Clock if tile.live_enabled => div()
+                        .size_full()
+                        .px(px(6.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(match tile.size {
+                                    TileSize::Small => 13.0,
+                                    TileSize::Medium => 22.0,
+                                    TileSize::Wide => 30.0,
+                                    TileSize::Large => 38.0,
+                                }))
+                                .text_color(tile_fg)
+                                .child(now.format("%H:%M").to_string()),
+                        )
+                        .when(tile.size != TileSize::Small, |el| {
+                            el.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(if tile.size == TileSize::Large {
+                                        14.0
+                                    } else {
+                                        11.5
+                                    }))
+                                    .text_color(tile_fg)
+                                    .opacity(0.85)
+                                    .child(format!("{} {}", now.format("%-m月%-d日"), weekday_str)),
+                            )
+                        })
+                        .into_any_element(),
+
+                    TileKind::Calendar if tile.live_enabled => div()
+                        .size_full()
+                        .px(px(6.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(1.0))
+                        .when(tile.size != TileSize::Small, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(if tile.size == TileSize::Large {
+                                        13.0
+                                    } else {
+                                        11.0
+                                    }))
+                                    .text_color(tile_fg)
+                                    .opacity(0.85)
+                                    .child(weekday_str),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(match tile.size {
+                                    TileSize::Small => 18.0,
+                                    TileSize::Medium => 28.0,
+                                    TileSize::Wide => 32.0,
+                                    TileSize::Large => 46.0,
+                                }))
+                                .line_height(px(match tile.size {
+                                    TileSize::Small => 20.0,
+                                    TileSize::Medium => 32.0,
+                                    TileSize::Wide => 36.0,
+                                    TileSize::Large => 52.0,
+                                }))
+                                .text_color(tile_fg)
+                                .child(now.format("%-d").to_string()),
+                        )
+                        .when(tile.size != TileSize::Small, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(tile_fg)
+                                    .opacity(0.75)
+                                    .child(now.format("%Y年%-m月").to_string()),
+                            )
+                        })
+                        .into_any_element(),
+
+                    TileKind::System if tile.live_enabled => {
+                        let cpu_pct = sys.cpu_percent.clamp(0.0, 100.0);
+                        let mem_pct = (sys.mem_percent as f32).clamp(0.0, 100.0);
+                        let track_bg = rgba(0xFFFFFF2E);
+                        let bar_fg = tile_fg;
+
+                        if tile.size == TileSize::Small {
+                            div()
+                                .size_full()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.0))
+                                .text_color(tile_fg)
+                                .child(format!("C {:0.0}%", cpu_pct))
+                                .child(format!("M {:0.0}%", mem_pct))
+                                .into_any_element()
+                        } else {
+                            let show_gb = matches!(tile.size, TileSize::Wide | TileSize::Large);
+                            div()
+                                .size_full()
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .flex()
+                                .flex_col()
+                                .justify_center()
+                                .gap(px(if tile.size == TileSize::Large { 10.0 } else { 6.0 }))
+                                // CPU 行
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .justify_between()
+                                                .text_size(px(11.0))
+                                                .text_color(tile_fg)
+                                                .child("CPU")
+                                                .child(format!("{:.0}%", cpu_pct)),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .h(px(5.0))
+                                                .rounded(px(3.0))
+                                                .bg(track_bg)
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(relative(cpu_pct / 100.0))
+                                                        .bg(bar_fg),
+                                                ),
+                                        ),
+                                )
+                                // 内存行
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .justify_between()
+                                                .text_size(px(11.0))
+                                                .text_color(tile_fg)
+                                                .child("内存")
+                                                .child(format!("{:.0}%", mem_pct)),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .h(px(5.0))
+                                                .rounded(px(3.0))
+                                                .bg(track_bg)
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(relative(mem_pct / 100.0))
+                                                        .bg(bar_fg),
+                                                ),
+                                        ),
+                                )
+                                .when(show_gb && sys.mem_total_gb > 0.1, |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(tile_fg)
+                                            .opacity(0.8)
+                                            .child(format!(
+                                                "{:.1} / {:.1} GB",
+                                                sys.mem_used_gb, sys.mem_total_gb
+                                            )),
+                                    )
+                                })
+                                .into_any_element()
+                        }
+                    }
+
+                    TileKind::Photos if tile.live_enabled => {
+                        if let Some(photo) = self.live.photo_for(&tile.id) {
+                            div()
+                                .relative()
+                                .size_full()
+                                .overflow_hidden()
+                                .rounded(px(t.tile_radius))
+                                .child(
+                                    img(ImageSource::Render(Arc::clone(&photo.image)))
+                                        .size_full()
+                                        .object_fit(ObjectFit::Cover),
+                                )
+                                .when(show_title, |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .right_0()
+                                            .bottom_0()
+                                            .px(px(6.0))
+                                            .pt(px(14.0))
+                                            .pb(px(4.0))
+                                            .rounded_b(px(t.tile_radius))
+                                            .bg(linear_gradient(
+                                                180.0,
+                                                linear_color_stop(rgba(0x00000000), 0.0),
+                                                linear_color_stop(rgba(0x000000BC), 0.75),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w(px(0.0))
+                                                    .line_clamp(2)
+                                                    .text_ellipsis()
+                                                    .text_size(px(11.0))
+                                                    .line_height(px(14.0))
+                                                    .text_color(rgba(0xFFFFFFFF))
+                                                    .child(tile.title.clone()),
+                                            ),
+                                    )
+                                })
+                                .into_any_element()
+                        } else {
+                            div()
+                                .size_full()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(4.0))
+                                .child(fluent_icon("\u{EB9F}", icon_px * 0.8, tile_fg))
+                                .when(show_title, |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(tile_fg)
+                                            .child(tile.title.clone()),
+                                    )
+                                })
+                                .into_any_element()
+                        }
+                    }
+
+                    _ => {
+                        let req_px = metrics.icon_request_pixels(tile.size, t.is_fill_layout);
+                        let icon_source = tile
+                            .custom_icon
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .or(tile.target.as_deref());
+                        let icon_img =
+                            icon_source.and_then(|p| self.icons.get_or_request(p, req_px, true));
+
+                        let fallback_glyph = match tile.kind {
+                            TileKind::Clock => "\u{E823}",
+                            TileKind::Calendar => "\u{E787}",
+                            TileKind::System => "\u{E9D9}",
+                            TileKind::Photos => "\u{EB9F}",
+                            TileKind::App => "\u{E7C3}",
+                        };
+
+                        if t.is_fill_layout {
+                            let base_pad = metrics.fill_padding(tile.size);
+                            let pad = if is_hovered {
+                                (base_pad - 2.0).max(1.0)
+                            } else {
+                                base_pad
+                            };
+                            let fill_side = (pt.width.min(pt.height) - pad * 2.0).max(16.0);
+
+                            let icon_el: AnyElement = if let Some(ri) = icon_img {
+                                img(ImageSource::Render(ri))
+                                    .w(px(fill_side))
+                                    .h(px(fill_side))
+                                    .into_any_element()
+                            } else {
+                                fluent_icon(fallback_glyph, fill_side * 0.55, tile_fg)
+                                    .into_any_element()
+                            };
+
+                            div()
+                                .relative()
+                                .size_full()
+                                .overflow_hidden()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon_el)
+                                .when(show_title && is_hovered, |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .left(px(0.0))
+                                            .right(px(0.0))
+                                            .bottom(px(0.0))
+                                            .px(px(6.0))
+                                            .pt(px(14.0))
+                                            .pb(px(5.0))
+                                            .rounded_b(px(t.tile_radius))
+                                            .bg(linear_gradient(
+                                                180.0,
+                                                linear_color_stop(rgba(0x00000000), 0.0),
+                                                linear_color_stop(rgba(0x000000C4), 0.72),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w(px(0.0))
+                                                    .line_clamp(2)
+                                                    .text_ellipsis()
+                                                    .text_center()
+                                                    .text_size(px(11.0))
+                                                    .line_height(px(14.0))
+                                                    .text_color(rgba(0xFFFFFFFF))
+                                                    .child(tile.title.clone()),
+                                            ),
+                                    )
+                                })
+                                .into_any_element()
+                        } else {
+                            let icon_el: AnyElement = if let Some(ri) = icon_img {
+                                img(ImageSource::Render(ri))
+                                    .w(px(icon_px))
+                                    .h(px(icon_px))
+                                    .into_any_element()
+                            } else {
+                                fluent_icon(fallback_glyph, icon_px * 0.72, tile_fg)
+                                    .into_any_element()
+                            };
+
+                            let title_font = (11.5 * metrics.scale().clamp(0.85, 1.15)).round();
+                            let line_h = title_font + 3.0;
+                            // 标题区固定占精确两行高度，保证单行与两行标题的同行图标水平对齐；
+                            // 底部负边距取约 0.85 行高，使单行标题上下留白均衡且两行标题不裁切
+                            let title_box_h = line_h * 2.0;
+                            let bottom_nudge = (line_h * 0.85).round();
+                            div()
+                                .size_full()
+                                .px(px(4.0))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .child(div().flex_shrink_0().child(icon_el))
+                                .when(show_title, |el| {
+                                    el.child(
+                                        div()
+                                            .w_full()
+                                            .min_w(px(0.0))
+                                            .h(px(title_box_h))
+                                            .mt(px(5.0))
+                                            .mb(px(-bottom_nudge))
+                                            .overflow_hidden()
+                                            .line_clamp(2)
+                                            .text_ellipsis()
+                                            .text_center()
+                                            .text_size(px(title_font))
+                                            .line_height(px(line_h))
+                                            .text_color(tile_fg)
+                                            .child(tile.title.clone()),
+                                    )
+                                })
+                                .into_any_element()
+                        }
+                    }
+                };
+
+                let tile_el = div()
+                    .id(SharedString::from(format!("tile-{gi}-{ti}")))
+                    .absolute()
+                    .left(px(pt.x))
+                    .top(px(pt.y))
+                    .w(px(pt.width))
+                    .h(px(pt.height))
+                    .rounded(px(t.tile_radius))
+                    .bg(tile_bg)
+                    .border_1()
+                    .border_color(if is_highlighted {
+                        t.accent
+                    } else {
+                        t.tile_border
+                    })
+                    .when(is_highlighted, |el| el.border_2())
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.tile_hover_bg).border_color(t.tile_hover_border))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if this.active_drag.is_some() {
+                            return;
+                        }
+                        if *hovered {
+                            if this.hovered_tile != Some((gi, ti)) {
+                                this.hovered_tile = Some((gi, ti));
+                                cx.notify();
+                            }
+                        } else if this.hovered_tile == Some((gi, ti)) {
+                            this.hovered_tile = None;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            if this.editing_group.is_some() {
+                                this.commit_inline_edit(cx);
+                            }
+                            let win_pos: (f32, f32) =
+                                (ev.position.x.into(), ev.position.y.into());
+                            let (cpos, _) = this.board_content_pos(win_pos);
+                            let tile_origin_x = pg_x + pt_x;
+                            let tile_origin_y =
+                                pg_y + TileMetrics::GROUP_HEADER_HEIGHT + pt_y;
+                            let grab = (
+                                (cpos.0 - tile_origin_x).clamp(4.0, pt_w - 4.0),
+                                (cpos.1 - tile_origin_y).clamp(4.0, pt_h - 4.0),
+                            );
+                            this.pending_drag = Some(PendingDrag::Tile {
+                                group_idx: gi,
+                                tile_idx: ti,
+                                start_pos: win_pos,
+                                grab_offset: grab,
+                            });
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            this.popup = Some(PopupMenu::Tile {
+                                group_idx: gi,
+                                tile_idx: ti,
+                                pos: ev.position,
+                            });
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+                    .child(body);
+
+                grid = grid.child(tile_el);
+            }
+
+            let group_box = div()
+                .absolute()
+                .left(px(pg.x))
+                .top(px(pg.y))
+                .w(px(pg.width))
+                .flex()
+                .flex_col()
+                .child(header)
+                .child(grid);
+
+            container = container.child(group_box);
+        }
+
+        div()
+            .id("tiles-canvas-scroll")
+            .track_scroll(&self.tiles_scroll)
+            .flex_1()
+            .h_full()
+            .overflow_y_scroll()
+            .px(px(20.0))
+            .py(px(12.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.editing_group.is_some() {
+                        this.commit_inline_edit(cx);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.pin_external_paths(paths.paths(), None);
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.popup = Some(PopupMenu::Canvas { pos: ev.position });
+                    cx.notify();
+                }),
+            )
+            .child(container)
+    }
+
+    /// 渲染跟随鼠标的真实拖拽幽灵浮层（真实磁贴 / 应用图标+已固定角标 / 整组缩略卡片）
+    fn render_drag_ghost(&self) -> Option<AnyElement> {
+        let drag = self.active_drag.as_ref()?;
+        let t = self.theme;
+        let metrics = TileMetrics::from_config(&self.cfg);
+
+        match drag {
+            ActiveDrag::Tile(d) => {
+                let (cx, cy) = d.cursor_win;
+                let (gx, gy) = d.grab_offset;
+
+                if d.is_new {
+                    // 从应用列表拖入：64×64 圆角玻璃底板 + 44×44 高清图标；已固定应用叠加「已固定」角标
+                    let icon_img = d
+                        .ghost_tile
+                        .target
+                        .as_deref()
+                        .and_then(|p| self.icons.get_or_request(p, 96, true));
+                    let left = cx - 44.0;
+                    let top = cy - 32.0;
+
+                    let plate = div()
+                        .w(px(64.0))
+                        .h(px(64.0))
+                        .rounded(px(if t.win11_round { 8.0 } else { 2.0 }))
+                        .bg(t.menu_bg)
+                        .border_1()
+                        .border_color(t.menu_border)
+                        .shadow_lg()
+                        .opacity(if d.already_pinned { 0.65 } else { 0.92 })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(if let Some(ri) = icon_img {
+                            img(ImageSource::Render(ri))
+                                .w(px(44.0))
+                                .h(px(44.0))
+                                .into_any_element()
+                        } else {
+                            fluent_icon("\u{E7C3}", 28.0, t.fg).into_any_element()
+                        });
+
+                    return Some(
+                        div()
+                            .absolute()
+                            .left(px(left))
+                            .top(px(top))
+                            .w(px(88.0))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(plate)
+                            .when(d.already_pinned, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(10.0))
+                                        .py(px(2.0))
+                                        .rounded(px(10.0))
+                                        .bg(t.menu_bg)
+                                        .border_1()
+                                        .border_color(t.menu_border)
+                                        .shadow_md()
+                                        .text_size(px(11.5))
+                                        .text_color(t.fg)
+                                        .child("已固定"),
+                                )
+                            })
+                            .into_any_element(),
+                    );
+                }
+
+                // 拖动已有磁贴：按真实尺寸渲染真实磁贴外观（透明样式补一层玻璃底色便于辨识）
+                let tile = &d.ghost_tile;
+                let (gw, gh) = d.ghost_size;
+                let (mut bg, fg) = t.tile_colors(&self.cfg, tile.color.as_deref());
+                if self.cfg.tile_style == "Transparent" && tile.color.is_none() {
+                    bg = t.menu_bg;
+                }
+                let req_px = metrics.icon_request_pixels(tile.size, t.is_fill_layout);
+                let icon_source = tile
+                    .custom_icon
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(tile.target.as_deref());
+                let icon_img =
+                    icon_source.and_then(|p| self.icons.get_or_request(p, req_px, true));
+                let fallback_glyph = match tile.kind {
+                    TileKind::Clock => "\u{E823}",
+                    TileKind::Calendar => "\u{E787}",
+                    TileKind::System => "\u{E9D9}",
+                    TileKind::Photos => "\u{EB9F}",
+                    TileKind::App => "\u{E7C3}",
+                };
+                let icon_side = if t.is_fill_layout {
+                    (gw.min(gh) - metrics.fill_padding(tile.size) * 2.0).max(16.0)
+                } else {
+                    metrics.icon_size(tile.size)
+                };
+                let show_title =
+                    !t.is_fill_layout && metrics.show_titles && tile.show_title && tile.size != TileSize::Small;
+                let ghost_font = (11.5 * metrics.scale().clamp(0.85, 1.15)).round();
+                let ghost_line_h = ghost_font + 3.0;
+                let ghost_nudge = (ghost_line_h * 0.85).round();
+
+                Some(
+                    div()
+                        .absolute()
+                        .left(px(cx - gx))
+                        .top(px(cy - gy))
+                        .w(px(gw))
+                        .h(px(gh))
+                        .rounded(px(t.tile_radius))
+                        .bg(bg)
+                        .border_1()
+                        .border_color(t.accent)
+                        .shadow_lg()
+                        .opacity(0.90)
+                        .px(px(4.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .child(div().flex_shrink_0().child(if let Some(ri) = icon_img {
+                            img(ImageSource::Render(ri))
+                                .w(px(icon_side))
+                                .h(px(icon_side))
+                                .into_any_element()
+                        } else {
+                            fluent_icon(fallback_glyph, icon_side * 0.65, fg).into_any_element()
+                        }))
+                        .when(show_title, |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .h(px(ghost_line_h * 2.0))
+                                    .mt(px(5.0))
+                                    .mb(px(-ghost_nudge))
+                                    .overflow_hidden()
+                                    .line_clamp(2)
+                                    .text_ellipsis()
+                                    .text_center()
+                                    .text_size(px(ghost_font))
+                                    .line_height(px(ghost_line_h))
+                                    .text_color(fg)
+                                    .child(tile.title.clone()),
+                            )
+                        })
+                        .into_any_element(),
+                )
+            }
+
+            ActiveDrag::Group(d) => {
+                // 拖动分组：渲染整组半透明预览卡片（标题 + 缩略磁贴网格）
+                let (cx, cy) = d.cursor_win;
+                let (gx, gy) = d.grab_offset;
+                let (gw, gh) = d.ghost_size;
+                let cols = d.ghost_group.effective_cells(metrics.group_cells);
+                let tl = layout_group_tiles(&d.ghost_group.tiles, cols, metrics, None);
+
+                let mut mini_grid = div()
+                    .relative()
+                    .w(px(tl.width))
+                    .h(px(tl.height.max(metrics.pitch() * 2.0)));
+
+                for pt in &tl.tiles {
+                    let tile = &d.ghost_group.tiles[pt.tile_index];
+                    let (tile_bg, tile_fg) = t.tile_colors(&self.cfg, tile.color.as_deref());
+                    let req_px = metrics.icon_request_pixels(tile.size, t.is_fill_layout);
+                    let icon_source = tile
+                        .custom_icon
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .or(tile.target.as_deref());
+                    let icon_img =
+                        icon_source.and_then(|p| self.icons.get_or_request(p, req_px, false));
+                    let side = if t.is_fill_layout {
+                        (pt.width.min(pt.height) - metrics.fill_padding(tile.size) * 2.0).max(14.0)
+                    } else {
+                        metrics.icon_size(tile.size)
+                    };
+                    mini_grid = mini_grid.child(
+                        div()
+                            .absolute()
+                            .left(px(pt.x))
+                            .top(px(pt.y))
+                            .w(px(pt.width))
+                            .h(px(pt.height))
+                            .rounded(px(t.tile_radius))
+                            .bg(tile_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(if let Some(ri) = icon_img {
+                                img(ImageSource::Render(ri))
+                                    .w(px(side))
+                                    .h(px(side))
+                                    .into_any_element()
+                            } else {
+                                fluent_icon("\u{E7C3}", side * 0.55, tile_fg).into_any_element()
+                            }),
+                    );
+                }
+
+                let title_text = if d.ghost_group.name.trim().is_empty() {
+                    "分组".to_string()
+                } else {
+                    d.ghost_group.name.clone()
+                };
+
+                Some(
+                    div()
+                        .absolute()
+                        .left(px(cx - gx))
+                        .top(px(cy - gy))
+                        .w(px(gw + 12.0))
+                        .h(px(gh + 8.0))
+                        .px(px(6.0))
+                        .pb(px(6.0))
+                        .rounded(px(if t.win11_round { 8.0 } else { 0.0 }))
+                        .bg(t.menu_bg)
+                        .border_1()
+                        .border_color(t.accent)
+                        .shadow_lg()
+                        .opacity(0.88)
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .h(px(TileMetrics::GROUP_HEADER_HEIGHT))
+                                .pb(px(6.0))
+                                .flex()
+                                .items_end()
+                                .text_size(px(13.0))
+                                .text_color(t.fg)
+                                .child(title_text),
+                        )
+                        .child(mini_grid)
+                        .into_any_element(),
+                )
+            }
+        }
+    }
+
+    /// 渲染浮层菜单（磁贴右键 / 应用右键 / 空白处右键 / 电源菜单）
+    ///
+    /// 使用全屏 `.occlude()` 透明遮罩 + 卡片 `.occlude()` 彻底阻断鼠标 hover / 点击穿透。
+    fn render_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let popup = self.popup.clone()?;
+        let t = self.theme;
+
+        let menu_item = |id: String,
+                         glyph: Option<&'static str>,
+                         label: String,
+                         on_click_fn: Box<dyn Fn(&mut StartView, &mut Window, &mut Context<StartView>)>| {
+            div()
+                .id(SharedString::from(id))
+                .h(px(30.0))
+                .px(px(10.0))
+                .rounded(px(t.item_radius))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .text_size(px(13.0))
+                .text_color(t.fg)
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.menu_hover))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.popup = None;
+                    on_click_fn(this, window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .when_some(glyph, |el, g| el.child(fluent_icon(g, 13.5, t.fg)))
+                .child(label)
+        };
+
+        // 切换项：固定文案 + 右侧开关；点击后不关闭菜单，便于即时看到状态变化
+        let toggle_item = |id: String,
+                           glyph: Option<&'static str>,
+                           label: String,
+                           checked: bool,
+                           on_toggle: Box<dyn Fn(&mut StartView, &mut Window, &mut Context<StartView>)>| {
+            let track_bg = if checked { t.accent } else { t.hover_fill };
+            let track_border = if checked { t.accent } else { t.field_border };
+            div()
+                .id(SharedString::from(id))
+                .h(px(30.0))
+                .px(px(10.0))
+                .rounded(px(t.item_radius))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .text_size(px(13.0))
+                .text_color(t.fg)
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.menu_hover))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_toggle(this, window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .when_some(glyph, |el, g| el.child(fluent_icon(g, 13.5, t.fg)))
+                .child(div().flex_1().child(label))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(32.0))
+                        .h(px(16.0))
+                        .px(px(2.0))
+                        .rounded(px(8.0))
+                        .bg(track_bg)
+                        .border_1()
+                        .border_color(track_border)
+                        .flex()
+                        .items_center()
+                        .when(checked, |el| el.justify_end())
+                        .when(!checked, |el| el.justify_start())
+                        .child(
+                            div()
+                                .w(px(10.0))
+                                .h(px(10.0))
+                                .rounded(px(5.0))
+                                .bg(if checked { rgba(0xFFFFFFFF) } else { t.fg_muted }),
+                        ),
+                )
+        };
+
+        // 选择项：标题行 + 下方分段按钮，一次列出全部可选值，当前值高亮；点击不关闭菜单
+        type MenuAction = Box<dyn Fn(&mut StartView, &mut Window, &mut Context<StartView>)>;
+        let choice_item = |id: &'static str,
+                           glyph: Option<&'static str>,
+                           label: &'static str,
+                           options: Vec<(&'static str, bool, MenuAction)>| {
+            let mut segments = div()
+                .p(px(2.0))
+                .rounded(px(t.item_radius + 1.0))
+                .bg(t.hover_fill)
+                .flex()
+                .items_center()
+                .gap(px(2.0));
+            for (i, (opt_label, active, on_pick)) in options.into_iter().enumerate() {
+                segments = segments.child(
+                    div()
+                        .id(SharedString::from(format!("{id}-{i}")))
+                        .flex_1()
+                        .h(px(24.0))
+                        .rounded(px(t.item_radius))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.0))
+                        .when(active, |el| el.bg(t.accent).text_color(rgba(0xFFFFFFFF)))
+                        .when(!active, |el| {
+                            el.text_color(t.fg)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(t.menu_hover))
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if !active {
+                                on_pick(this, window, cx);
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .child(opt_label),
+                );
+            }
+            div()
+                .px(px(10.0))
+                .pt(px(4.0))
+                .pb(px(4.0))
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .text_size(px(13.0))
+                        .text_color(t.fg)
+                        .when_some(glyph, |el, g| el.child(fluent_icon(g, 13.5, t.fg)))
+                        .child(label),
+                )
+                .child(segments)
+        };
+
+        let separator = || {
+            div()
+                .h(px(1.0))
+                .my(px(3.0))
+                .mx(px(6.0))
+                .bg(t.menu_border)
+        };
+
+        let mut card = div()
+            .id("popup-menu-card")
+            .occlude()
+            .w(px(224.0))
+            .p(px(5.0))
+            .rounded(px(if t.win11_round { 8.0 } else { 0.0 }))
+            .bg(t.menu_bg)
+            .border_1()
+            .border_color(t.menu_border)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+
+        let wrap_backdrop = |positioned_card: Div| -> AnyElement {
+            div()
+                .id("popup-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.popup = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.popup = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .child(positioned_card)
+                .into_any_element()
+        };
+
+        let pos = match popup {
+            PopupMenu::Power => {
+                card = card
+                    .w(px(176.0))
+                    .child(menu_item(
+                        "pwr-lock".into(),
+                        Some("\u{E72E}"),
+                        "锁定".into(),
+                        Box::new(|this, _, _| {
+                            this.hide_start();
+                            power_lock();
+                        }),
+                    ))
+                    .child(menu_item(
+                        "pwr-sleep".into(),
+                        Some("\u{E708}"),
+                        "睡眠".into(),
+                        Box::new(|this, _, _| {
+                            this.hide_start();
+                            power_sleep();
+                        }),
+                    ))
+                    .child(menu_item(
+                        "pwr-signout".into(),
+                        Some("\u{F3B1}"),
+                        "注销".into(),
+                        Box::new(|this, _, _| {
+                            this.hide_start();
+                            power_sign_out();
+                        }),
+                    ))
+                    .child(menu_item(
+                        "pwr-restart".into(),
+                        Some("\u{E777}"),
+                        "重启".into(),
+                        Box::new(|this, _, _| {
+                            this.hide_start();
+                            power_restart();
+                        }),
+                    ))
+                    .child(menu_item(
+                        "pwr-shutdown".into(),
+                        Some("\u{E7E8}"),
+                        "关机".into(),
+                        Box::new(|this, _, _| {
+                            this.hide_start();
+                            power_shutdown();
+                        }),
+                    ));
+                return Some(wrap_backdrop(
+                    div()
+                        .absolute()
+                        .left(px(RAIL_WIDTH + 6.0))
+                        .bottom(px(12.0))
+                        .child(card),
+                ));
+            }
+
+            PopupMenu::Tile {
+                group_idx,
+                tile_idx,
+                pos,
+            } => {
+                let Some(tile) = self
+                    .cfg
+                    .groups
+                    .get(group_idx)
+                    .and_then(|g| g.tiles.get(tile_idx))
+                    .cloned()
+                else {
+                    return None;
+                };
+
+                // 磁贴大小（小 / 中 / 宽 / 大），与“图标布局”“主题”同款分段选择
+                card = card
+                    .child(choice_item(
+                        "tile-size",
+                        Some("\u{E740}"),
+                        "磁贴大小",
+                        [
+                            TileSize::Small,
+                            TileSize::Medium,
+                            TileSize::Wide,
+                            TileSize::Large,
+                        ]
+                        .into_iter()
+                        .map(|sz| {
+                            let action: MenuAction = Box::new(move |this, _, _| {
+                                if let Some(tl) = this
+                                    .cfg
+                                    .groups
+                                    .get_mut(group_idx)
+                                    .and_then(|g| g.tiles.get_mut(tile_idx))
+                                {
+                                    tl.size = sz;
+                                    this.save_config();
+                                }
+                            });
+                            (sz.label(), tile.size == sz, action)
+                        })
+                        .collect(),
+                    ))
+                    .child(separator());
+
+                // 重命名、隐藏/显示标题
+                let title_for_rename = tile.title.clone();
+                card = card
+                    .child(menu_item(
+                        "tile-rename".into(),
+                        Some("\u{E8AC}"),
+                        "重命名…".into(),
+                        Box::new(move |this, window, cx| {
+                            this.begin_modal_input(
+                                ModalDialog::RenameTile {
+                                    group_idx,
+                                    tile_idx,
+                                },
+                                title_for_rename.clone(),
+                                "输入磁贴显示标题",
+                                window,
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(toggle_item(
+                        "tile-toggle-title".into(),
+                        Some("\u{E8D2}"),
+                        "显示磁贴标题".into(),
+                        tile.show_title,
+                        Box::new(move |this, _, _| {
+                            if let Some(tl) = this
+                                .cfg
+                                .groups
+                                .get_mut(group_idx)
+                                .and_then(|g| g.tiles.get_mut(tile_idx))
+                            {
+                                tl.show_title = !tl.show_title;
+                                this.save_config();
+                            }
+                        }),
+                    ));
+
+                // 动态磁贴专属开关与照片目录选择
+                if tile.kind != TileKind::App {
+                    let live_on = tile.live_enabled;
+                    card = card.child(toggle_item(
+                        "tile-toggle-live".into(),
+                        Some("\u{E768}"),
+                        "动态磁贴".into(),
+                        live_on,
+                        Box::new(move |this, _, _| {
+                            if let Some(tl) = this
+                                .cfg
+                                .groups
+                                .get_mut(group_idx)
+                                .and_then(|g| g.tiles.get_mut(tile_idx))
+                            {
+                                tl.live_enabled = !tl.live_enabled;
+                                this.save_config();
+                                let _ = this.live.tick_second(&this.cfg);
+                            }
+                        }),
+                    ));
+                    if tile.kind == TileKind::Photos {
+                        let tid = tile.id.clone();
+                        let cur_dir = tile.target.clone();
+                        card = card.child(menu_item(
+                            "tile-pick-photos".into(),
+                            Some("\u{E8B7}"),
+                            "选择照片文件夹…".into(),
+                            Box::new(move |this, _, _| {
+                                let tx = this.event_tx.clone();
+                                let id = tid.clone();
+                                pick_folder_async(
+                                    "选择照片轮播文件夹",
+                                    cur_dir.clone(),
+                                    move |folder| {
+                                        let _ = tx.try_send(SystemEvent::PhotoFolderPicked {
+                                            tile_id: id,
+                                            folder,
+                                        });
+                                    },
+                                );
+                            }),
+                        ));
+                    }
+                }
+
+                // 磁贴自定义色板
+                let mut swatches = div()
+                    .px(px(10.0))
+                    .pt(px(5.0))
+                    .pb(px(4.0))
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(5.0));
+                // 第一个块：恢复默认色
+                let is_default_color = tile.color.is_none();
+                swatches = swatches.child(
+                    div()
+                        .id("tile-color-default")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .rounded(px(4.0))
+                        .bg(t.hover_fill)
+                        .border_1()
+                        .border_color(if is_default_color {
+                            t.accent
+                        } else {
+                            t.menu_border
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .tooltip_show_delay(Duration::from_millis(200))
+                        .tooltip(build_tooltip("恢复默认颜色", t))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(tl) = this
+                                .cfg
+                                .groups
+                                .get_mut(group_idx)
+                                .and_then(|g| g.tiles.get_mut(tile_idx))
+                            {
+                                tl.color = None;
+                                this.save_config();
+                            }
+                            this.popup = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .child(fluent_icon("\u{E711}", 9.0, t.fg_muted)),
+                );
+                for (c_name, hex) in TILE_COLOR_SWATCHES {
+                    let selected = tile
+                        .color
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(hex));
+                    let col_rgba = crate::ui::theme::parse_hex_rgba(hex).unwrap_or(t.accent);
+                    let hex_owned = (*hex).to_string();
+                    swatches = swatches.child(
+                        div()
+                            .id(SharedString::from(format!("tile-col-{hex}")))
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(4.0))
+                            .bg(col_rgba)
+                            .border_1()
+                            .border_color(if selected {
+                                rgba(0xFFFFFFFF)
+                            } else {
+                                rgba(0x00000033)
+                            })
+                            .cursor_pointer()
+                            .tooltip_show_delay(Duration::from_millis(200))
+                            .tooltip(build_tooltip(*c_name, t))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(tl) = this
+                                    .cfg
+                                    .groups
+                                    .get_mut(group_idx)
+                                    .and_then(|g| g.tiles.get_mut(tile_idx))
+                                {
+                                    tl.color = Some(hex_owned.clone());
+                                    this.save_config();
+                                }
+                                this.popup = None;
+                                cx.stop_propagation();
+                                cx.notify();
+                            })),
+                    );
+                }
+
+                card = card
+                    .child(separator())
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .pt(px(4.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .text_size(px(13.0))
+                            .text_color(t.fg)
+                            .child(fluent_icon("\u{E790}", 13.5, t.fg))
+                            .child("磁贴颜色"),
+                    )
+                    .child(swatches)
+                    .child(separator());
+
+                // 应用磁贴专属操作
+                if tile.kind == TileKind::App {
+                    card = card.child(menu_item(
+                        "tile-launch-settings".into(),
+                        Some("\u{E70F}"),
+                        "启动设置…".into(),
+                        Box::new(move |this, window, cx| {
+                            this.open_tile_launch_settings(group_idx, tile_idx, window, cx);
+                        }),
+                    ));
+                    if let Some(p) = tile.target.clone() {
+                        let p_admin = p.clone();
+                        let a_admin = tile.arguments.clone();
+                        let d_admin = tile.working_directory.clone();
+                        card = card.child(menu_item(
+                            "tile-admin".into(),
+                            Some("\u{E7EF}"),
+                            "以管理员身份运行".into(),
+                            Box::new(move |this, _, _| {
+                                this.launch_app_item(
+                                    &p_admin,
+                                    a_admin.as_deref(),
+                                    d_admin.as_deref(),
+                                    true,
+                                );
+                            }),
+                        ));
+                        if Path::new(&p).exists() {
+                            card = card.child(menu_item(
+                                "tile-loc".into(),
+                                Some("\u{E838}"),
+                                "打开文件位置".into(),
+                                Box::new(move |this, _, _| {
+                                    open_location(&p);
+                                    if !this.cfg.keep_open_after_launch {
+                                        this.hide_start();
+                                    }
+                                }),
+                            ));
+                        }
+                    }
+                }
+
+                card = card.child(menu_item(
+                    "tile-unpin".into(),
+                    Some("\u{E77A}"),
+                    "取消固定".into(),
+                    Box::new(move |this, _, _| {
+                        this.unpin_tile(group_idx, tile_idx);
+                    }),
+                ));
+                pos
+            }
+
+            PopupMenu::App { name, target, pos } => {
+                let pinned = self.is_target_pinned(&target);
+                let t_open = target.clone();
+                let t_pin = target.clone();
+                let n_pin = name.clone();
+                let t_admin = target.clone();
+                let t_loc = target.clone();
+                let is_lnk = target.to_ascii_lowercase().ends_with(".lnk") && Path::new(&target).exists();
+                let n_del = name.clone();
+                let t_del = target.clone();
+
+                card = card
+                    .child(menu_item(
+                        "app-open".into(),
+                        Some("\u{E8A7}"),
+                        "打开".into(),
+                        Box::new(move |this, _, _| {
+                            this.launch_app_item(&t_open, None, None, false);
+                        }),
+                    ))
+                    .child(if pinned {
+                        menu_item(
+                            "app-unpin".into(),
+                            Some("\u{E77A}"),
+                            "从开始屏幕取消固定".into(),
+                            Box::new(move |this, _, _| {
+                                this.unpin_by_target(&t_pin);
+                            }),
+                        )
+                    } else {
+                        menu_item(
+                            "app-pin".into(),
+                            Some("\u{E840}"),
+                            "固定到开始屏幕".into(),
+                            Box::new(move |this, _, _| {
+                                this.pin_app(n_pin.clone(), t_pin.clone(), None);
+                            }),
+                        )
+                    })
+                    .child(menu_item(
+                        "app-admin".into(),
+                        Some("\u{E7EF}"),
+                        "以管理员身份运行".into(),
+                        Box::new(move |this, _, _| {
+                            this.launch_app_item(&t_admin, None, None, true);
+                        }),
+                    ));
+
+                if Path::new(&t_loc).exists() {
+                    card = card.child(menu_item(
+                        "app-loc".into(),
+                        Some("\u{E838}"),
+                        "打开文件位置".into(),
+                        Box::new(move |this, _, _| {
+                            open_location(&t_loc);
+                            this.hide_start();
+                        }),
+                    ));
+                }
+                if is_lnk {
+                    card = card.child(separator()).child(menu_item(
+                        "app-del-lnk".into(),
+                        Some("\u{E74D}"),
+                        "删除快捷方式…".into(),
+                        Box::new(move |this, _, _| {
+                            this.modal = Some(ModalDialog::DeleteShortcut {
+                                name: n_del.clone(),
+                                target: t_del.clone(),
+                            });
+                        }),
+                    ));
+                }
+                pos
+            }
+
+            PopupMenu::Canvas { pos } => {
+                // 添加动态磁贴紧凑四连按钮
+                let live_row = div()
+                    .px(px(10.0))
+                    .pt(px(5.0))
+                    .pb(px(4.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .children(
+                        [
+                            ("时钟", TileKind::Clock),
+                            ("日历", TileKind::Calendar),
+                            ("监视", TileKind::System),
+                            ("照片", TileKind::Photos),
+                        ]
+                        .into_iter()
+                        .map(|(lbl, kind)| {
+                            div()
+                                .id(SharedString::from(format!("add-live-{kind:?}")))
+                                .flex_1()
+                                .h(px(26.0))
+                                .rounded(px(t.item_radius))
+                                .bg(t.hover_fill)
+                                .text_size(px(12.0))
+                                .text_color(t.fg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(t.accent).text_color(rgba(0xFFFFFFFF)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.add_live_tile(kind);
+                                    this.popup = None;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }))
+                                .child(lbl)
+                        }),
+                    );
+
+                card = card
+                    .child(menu_item(
+                        "cv-new-group".into(),
+                        Some("\u{E710}"),
+                        "新建分组".into(),
+                        Box::new(|this, _, _| {
+                            let idx = this.cfg.groups.len() + 1;
+                            this.cfg.groups.push(TileGroup::new(format!("分组 {idx}")));
+                            this.save_config();
+                        }),
+                    ))
+                    .child(menu_item(
+                        "cv-add-url".into(),
+                        Some("\u{E71B}"),
+                        "添加网址 / 路径…".into(),
+                        Box::new(|this, window, cx| {
+                            this.open_add_url_dialog(window, cx);
+                        }),
+                    ))
+                    .child(separator())
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .pt(px(4.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .text_size(px(13.0))
+                            .text_color(t.fg)
+                            .child(fluent_icon("\u{E768}", 13.5, t.fg))
+                            .child("添加动态磁贴"),
+                    )
+                    .child(live_row)
+                    .child(separator())
+                    .child(choice_item(
+                        "cv-layout",
+                        Some("\u{F0E2}"),
+                        "图标布局",
+                        [("Stacked", "上图下文"), ("Fill", "铺满")]
+                            .into_iter()
+                            .map(|(value, lbl)| {
+                                let active = if value == "Fill" {
+                                    self.cfg.tile_content_layout == "Fill"
+                                } else {
+                                    self.cfg.tile_content_layout != "Fill"
+                                };
+                                let action: MenuAction = Box::new(move |this, _, _| {
+                                    this.cfg.tile_content_layout = value.to_string();
+                                    this.theme = ThemePalette::from_config(&this.cfg);
+                                    this.icons.clear_all();
+                                    this.save_config();
+                                });
+                                (lbl, active, action)
+                            })
+                            .collect(),
+                    ))
+                    .child(choice_item(
+                        "cv-theme",
+                        Some("\u{E706}"),
+                        "主题",
+                        [("System", "跟随系统"), ("Light", "浅色"), ("Dark", "深色")]
+                            .into_iter()
+                            .map(|(value, lbl)| {
+                                let active = match self.cfg.theme.as_str() {
+                                    "Light" | "Dark" => self.cfg.theme == value,
+                                    _ => value == "System",
+                                };
+                                let action: MenuAction = Box::new(move |this, _, cx| {
+                                    this.cfg.theme = value.to_string();
+                                    this.apply_theme_refresh(cx);
+                                    this.save_config();
+                                });
+                                (lbl, active, action)
+                            })
+                            .collect(),
+                    ))
+                    .child(separator())
+                    .child(menu_item(
+                        "cv-refresh".into(),
+                        Some("\u{E72C}"),
+                        "刷新应用列表".into(),
+                        Box::new(|this, _, _| {
+                            this.refresh_catalog();
+                            this.set_toast("正在刷新应用列表…");
+                        }),
+                    ))
+                    .child(menu_item(
+                        "cv-cfg".into(),
+                        Some("\u{E838}"),
+                        "打开配置文件夹".into(),
+                        Box::new(|this, _, _| {
+                            let dir = ConfigStore::dir();
+                            let _ = std::fs::create_dir_all(&dir);
+                            if let Some(s) = dir.to_str() {
+                                launch(s, None, false);
+                            }
+                            this.hide_start();
+                        }),
+                    ))
+                    .child(separator())
+                    .child(menu_item(
+                        "cv-settings".into(),
+                        Some("\u{E713}"),
+                        "TileStart 设置…".into(),
+                        Box::new(|this, _, _| {
+                            let _ = this.event_tx.try_send(SystemEvent::OpenSettings);
+                        }),
+                    ))
+                    .child(menu_item(
+                        "cv-exit".into(),
+                        Some("\u{E7E8}"),
+                        "退出 TileStart".into(),
+                        Box::new(|this, _, cx| {
+                            this.save_config();
+                            hook::stop_hooks();
+                            cx.quit();
+                        }),
+                    ));
+                pos
+            }
+        };
+
+        // 由 anchored 按菜单实际尺寸做溢出处理：放不下时向左/向上翻转到鼠标另一侧，
+        // 仍放不下则贴窗口边缘（留 8px 边距）
+        Some(wrap_backdrop(
+            div().absolute().inset_0().child(
+                anchored()
+                    .anchor(Anchor::TopLeft)
+                    .attach(Bounds::new(pos, size(px(0.0), px(0.0))), Anchor::BottomRight)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(card),
+            ),
+        ))
+    }
+
+    /// 渲染居中内联对话框（重命名 / 一站式磁贴启动设置 / 添加网址路径 / 删除确认）
+    fn render_modal(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let modal = self.modal.clone()?;
+        let t = self.theme;
+        let radius = if t.win11_round { 8.0 } else { 0.0 };
+        let is_wide_form = matches!(
+            modal,
+            ModalDialog::TileLaunchSettings { .. } | ModalDialog::AddUrlOrPath
+        );
+        let is_delete_group = matches!(modal, ModalDialog::DeleteGroup { .. });
+
+        let field_box = |input: Entity<SearchInput>, window: &Window, cx: &mut Context<Self>| {
+            let focused = input.read(cx).focus_handle(cx).is_focused(window);
+            let focus_inp = input.clone();
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .h(px(32.0))
+                .px(px(10.0))
+                .rounded(px(t.item_radius))
+                .bg(t.field_bg)
+                .border_1()
+                .border_color(if focused { t.accent } else { t.field_border })
+                .flex()
+                .items_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_, _, window, cx| {
+                        let handle = focus_inp.read(cx).focus_handle(cx);
+                        window.focus(&handle, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .child(input)
+        };
+
+        let card_content: Div = match modal {
+            ModalDialog::RenameTile { .. } => div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(div().text_size(px(15.0)).text_color(t.fg).child("重命名磁贴"))
+                .child(
+                    div()
+                        .h(px(34.0))
+                        .px(px(10.0))
+                        .rounded(px(t.item_radius))
+                        .bg(t.field_bg)
+                        .border_1()
+                        .border_color(t.accent)
+                        .flex()
+                        .items_center()
+                        .child(self.inline_input.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("modal-cancel")
+                                .px(px(14.0))
+                                .py(px(6.0))
+                                .rounded(px(t.item_radius))
+                                .bg(t.hover_fill)
+                                .text_size(px(13.0))
+                                .text_color(t.fg)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.modal = None;
+                                    cx.notify();
+                                }))
+                                .child("取消"),
+                        )
+                        .child(
+                            div()
+                                .id("modal-ok")
+                                .px(px(14.0))
+                                .py(px(6.0))
+                                .rounded(px(t.item_radius))
+                                .bg(t.accent)
+                                .text_size(px(13.0))
+                                .text_color(rgba(0xFFFFFFFF))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.commit_inline_edit(cx);
+                                    cx.notify();
+                                }))
+                                .child("确定"),
+                        ),
+                ),
+
+            ModalDialog::TileLaunchSettings {
+                group_idx,
+                tile_idx,
+                run_as_admin,
+            } => {
+                let tile_title = self
+                    .cfg
+                    .groups
+                    .get(group_idx)
+                    .and_then(|g| g.tiles.get(tile_idx))
+                    .map(|tl| tl.title.clone())
+                    .unwrap_or_else(|| "磁贴".to_string());
+                let cur_icon_txt = self.form_icon_input.read(cx).text().trim().to_string();
+                let cur_target_txt = self.form_target_input.read(cx).text().trim().to_string();
+                let preview_src = if !cur_icon_txt.is_empty() {
+                    Some(cur_icon_txt.as_str())
+                } else if !cur_target_txt.is_empty() {
+                    Some(cur_target_txt.as_str())
+                } else {
+                    None
+                };
+                let preview_img =
+                    preview_src.and_then(|p| self.icons.get_or_request(p, 64, true));
+                let has_custom_icon = !cur_icon_txt.is_empty();
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .text_color(t.fg)
+                                    .child(format!("磁贴启动设置 · {tile_title}")),
+                            ),
+                    )
+                    // 1. 目标路径 / 网址
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(t.fg_muted)
+                                    .child("目标（程序路径 / 文件夹 / 网址 / UWP）"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(field_box(self.form_target_input.clone(), window, cx))
+                                    .child(
+                                        div()
+                                            .id("tls-pick-target")
+                                            .h(px(32.0))
+                                            .px(px(10.0))
+                                            .rounded(px(t.item_radius))
+                                            .bg(t.hover_fill)
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(12.0))
+                                            .text_color(t.fg)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let tx = this.event_tx.clone();
+                                                let cur = this
+                                                    .form_target_input
+                                                    .read(cx)
+                                                    .text()
+                                                    .trim()
+                                                    .to_string();
+                                                let init = Path::new(&cur)
+                                                    .parent()
+                                                    .filter(|p| p.is_dir())
+                                                    .and_then(|p| p.to_str())
+                                                    .map(str::to_string);
+                                                pick_file_async(
+                                                    "选择启动目标文件",
+                                                    "可执行程序与快捷方式",
+                                                    "*.exe;*.lnk;*.bat;*.cmd;*.ps1;*.msc",
+                                                    init,
+                                                    move |path| {
+                                                        let _ = tx.try_send(
+                                                            SystemEvent::ModalFieldPicked {
+                                                                field: ModalPickField::TileTarget,
+                                                                path,
+                                                            },
+                                                        );
+                                                    },
+                                                );
+                                            }))
+                                            .child("浏览…"),
+                                    ),
+                            ),
+                    )
+                    // 2. 启动参数
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(t.fg_muted)
+                                    .child("启动参数（可选，支持 %环境变量%）"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .child(field_box(self.form_args_input.clone(), window, cx)),
+                            ),
+                    )
+                    // 3. 工作目录
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(t.fg_muted)
+                                    .child("工作目录（可选，留空自动使用目标所在目录）"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(field_box(self.form_workdir_input.clone(), window, cx))
+                                    .child(
+                                        div()
+                                            .id("tls-pick-workdir")
+                                            .h(px(32.0))
+                                            .px(px(10.0))
+                                            .rounded(px(t.item_radius))
+                                            .bg(t.hover_fill)
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(12.0))
+                                            .text_color(t.fg)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let tx = this.event_tx.clone();
+                                                let cur = this
+                                                    .form_workdir_input
+                                                    .read(cx)
+                                                    .text()
+                                                    .trim()
+                                                    .to_string();
+                                                let init = if !cur.is_empty()
+                                                    && Path::new(&cur).is_dir()
+                                                {
+                                                    Some(cur)
+                                                } else {
+                                                    None
+                                                };
+                                                pick_folder_async(
+                                                    "选择启动工作目录",
+                                                    init,
+                                                    move |path| {
+                                                        let _ = tx.try_send(
+                                                            SystemEvent::ModalFieldPicked {
+                                                                field: ModalPickField::TileWorkDir,
+                                                                path,
+                                                            },
+                                                        );
+                                                    },
+                                                );
+                                            }))
+                                            .child("浏览…"),
+                                    ),
+                            ),
+                    )
+                    // 4. 自定义图标
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(t.fg_muted)
+                                    .child("自定义图标（可选，支持 .png / .ico / .webp / .exe）"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(px(32.0))
+                                            .h(px(32.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(t.item_radius))
+                                            .bg(t.field_bg)
+                                            .border_1()
+                                            .border_color(t.field_border)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(if let Some(ri) = preview_img {
+                                                img(ImageSource::Render(ri))
+                                                    .w(px(24.0))
+                                                    .h(px(24.0))
+                                                    .into_any_element()
+                                            } else {
+                                                fluent_icon("\u{E7C3}", 15.0, t.fg_muted)
+                                                    .into_any_element()
+                                            }),
+                                    )
+                                    .child(field_box(self.form_icon_input.clone(), window, cx))
+                                    .child(
+                                        div()
+                                            .id("tls-pick-icon")
+                                            .h(px(32.0))
+                                            .px(px(10.0))
+                                            .rounded(px(t.item_radius))
+                                            .bg(t.hover_fill)
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(12.0))
+                                            .text_color(t.fg)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, _| {
+                                                let tx = this.event_tx.clone();
+                                                pick_file_async(
+                                                    "选择磁贴自定义图标",
+                                                    "图标与图片文件",
+                                                    "*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp;*.exe",
+                                                    Some(pictures_dir()),
+                                                    move |path| {
+                                                        let _ = tx.try_send(
+                                                            SystemEvent::ModalFieldPicked {
+                                                                field: ModalPickField::TileIcon,
+                                                                path,
+                                                            },
+                                                        );
+                                                    },
+                                                );
+                                            }))
+                                            .child("选择…"),
+                                    )
+                                    .when(has_custom_icon, |el| {
+                                        el.child(
+                                            div()
+                                                .id("tls-clear-icon")
+                                                .h(px(32.0))
+                                                .px(px(8.0))
+                                                .rounded(px(t.item_radius))
+                                                .bg(t.hover_fill)
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(12.0))
+                                                .text_color(t.fg_muted)
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.form_icon_input
+                                                        .update(cx, |inp, cx| inp.clear(cx));
+                                                    cx.notify();
+                                                }))
+                                                .child("清除"),
+                                        )
+                                    }),
+                            ),
+                    )
+                    // 5. 始终以管理员身份运行开关
+                    .child(
+                        div()
+                            .pt(px(2.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(t.fg)
+                                    .child("始终以管理员身份运行"),
+                            )
+                            .child(
+                                div()
+                                    .id("tls-toggle-admin")
+                                    .w(px(40.0))
+                                    .h(px(22.0))
+                                    .px(px(3.0))
+                                    .rounded(px(11.0))
+                                    .bg(if run_as_admin {
+                                        t.accent
+                                    } else {
+                                        t.hover_fill
+                                    })
+                                    .border_1()
+                                    .border_color(if run_as_admin {
+                                        t.accent
+                                    } else {
+                                        t.field_border
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .when(run_as_admin, |el| el.justify_end())
+                                    .when(!run_as_admin, |el| el.justify_start())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(ModalDialog::TileLaunchSettings {
+                                            ref mut run_as_admin,
+                                            ..
+                                        }) = this.modal
+                                        {
+                                            *run_as_admin = !*run_as_admin;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(14.0))
+                                            .h(px(14.0))
+                                            .rounded(px(7.0))
+                                            .bg(if run_as_admin {
+                                                rgba(0xFFFFFFFF)
+                                            } else {
+                                                t.fg_muted
+                                            }),
+                                    ),
+                            ),
+                    )
+                    // 底部保存/取消按钮
+                    .child(
+                        div()
+                            .pt(px(4.0))
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("tls-cancel")
+                                    .px(px(14.0))
+                                    .py(px(6.0))
+                                    .rounded(px(t.item_radius))
+                                    .bg(t.hover_fill)
+                                    .text_size(px(13.0))
+                                    .text_color(t.fg)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = None;
+                                        cx.notify();
+                                    }))
+                                    .child("取消"),
+                            )
+                            .child(
+                                div()
+                                    .id("tls-save")
+                                    .px(px(16.0))
+                                    .py(px(6.0))
+                                    .rounded(px(t.item_radius))
+                                    .bg(t.accent)
+                                    .text_size(px(13.0))
+                                    .text_color(rgba(0xFFFFFFFF))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.commit_modal_form(cx);
+                                        cx.notify();
+                                    }))
+                                    .child("保存"),
+                            ),
+                    )
+            }
+
+            ModalDialog::AddUrlOrPath => div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_size(px(15.0))
+                        .text_color(t.fg)
+                        .child("添加网址 / 路径磁贴"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(t.fg_muted)
+                                .child("网址或本地路径"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(field_box(self.form_target_input.clone(), window, cx))
+                                .child(
+                                    div()
+                                        .id("add-url-browse")
+                                        .h(px(32.0))
+                                        .px(px(10.0))
+                                        .rounded(px(t.item_radius))
+                                        .bg(t.hover_fill)
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(12.0))
+                                        .text_color(t.fg)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            let tx = this.event_tx.clone();
+                                            pick_file_async(
+                                                "选择程序或文件",
+                                                "可执行程序与文件",
+                                                "*.exe;*.lnk;*.bat;*.cmd;*.ps1",
+                                                None,
+                                                move |path| {
+                                                    let _ = tx.try_send(
+                                                        SystemEvent::ModalFieldPicked {
+                                                            field: ModalPickField::AddUrlTarget,
+                                                            path,
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                        }))
+                                        .child("浏览…"),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(t.fg_muted)
+                                .child("磁贴名称（留空自动识别）"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .child(field_box(self.form_args_input.clone(), window, cx)),
+                        ),
+                )
+                .child(
+                    div()
+                        .pt(px(4.0))
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("add-url-cancel")
+                                .px(px(14.0))
+                                .py(px(6.0))
+                                .rounded(px(t.item_radius))
+                                .bg(t.hover_fill)
+                                .text_size(px(13.0))
+                                .text_color(t.fg)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.modal = None;
+                                    cx.notify();
+                                }))
+                                .child("取消"),
+                        )
+                        .child(
+                            div()
+                                .id("add-url-ok")
+                                .px(px(16.0))
+                                .py(px(6.0))
+                                .rounded(px(t.item_radius))
+                                .bg(t.accent)
+                                .text_size(px(13.0))
+                                .text_color(rgba(0xFFFFFFFF))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.commit_modal_form(cx);
+                                    cx.notify();
+                                }))
+                                .child("添加"),
+                        ),
+                ),
+            ModalDialog::DeleteGroup { group_idx, fate } => {
+                let Some(group) = self.cfg.groups.get(group_idx) else {
+                    return None;
+                };
+                let gname = group_display_name(group);
+                let count = group.tiles.len();
+                let danger = rgba(0xC42B1CFF);
+                let has_others = self.cfg.groups.len() > 1;
+                let moving = matches!(fate, TileFate::MoveTo(_));
+
+                // 单选卡片：圆形单选点 + 标题 + 说明，选中时强调色描边
+                let radio_dot = move |selected: bool, accent: gpui::Rgba| {
+                    div()
+                        .flex_shrink_0()
+                        .size(px(16.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(if selected { accent } else { t.field_border })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(selected, |el| {
+                            el.child(div().size(px(8.0)).rounded_full().bg(accent))
+                        })
+                };
+                let option_card = |id: &'static str,
+                                   selected: bool,
+                                   accent: gpui::Rgba,
+                                   title: String,
+                                   desc: String,
+                                   next: TileFate| {
+                    div()
+                        .id(id)
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .rounded(px(t.item_radius + 2.0))
+                        .border_1()
+                        .border_color(if selected { accent } else { t.menu_border })
+                        .bg(if selected { t.hover_fill } else { rgba(0x00000000) })
+                        .flex()
+                        .items_start()
+                        .gap(px(10.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.hover_fill))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.modal = Some(ModalDialog::DeleteGroup { group_idx, fate: next });
+                            cx.notify();
+                        }))
+                        .child(div().mt(px(1.0)).child(radio_dot(selected, accent)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(div().text_size(px(13.0)).text_color(t.fg).child(title))
+                                .child(div().text_size(px(11.5)).text_color(t.fg_muted).child(desc)),
+                        )
+                };
+
+                // 「移至其他分组」下方的目标分组列表（仅在选中该项时展开）
+                // 同名分组（如多个「新分组」）靠其中前几个磁贴的名称区分
+                let tile_preview = |g: &TileGroup| -> String {
+                    let mut tiles: Vec<&Tile> = g.tiles.iter().collect();
+                    tiles.sort_by_key(|t| (t.row.unwrap_or(i32::MAX), t.col.unwrap_or(i32::MAX)));
+                    let names: Vec<&str> = tiles
+                        .iter()
+                        .map(|t| t.title.trim())
+                        .filter(|s| !s.is_empty())
+                        .take(3)
+                        .collect();
+                    if names.is_empty() {
+                        "（空分组）".to_string()
+                    } else if g.tiles.len() > names.len() {
+                        format!("{}…", names.join("、"))
+                    } else {
+                        names.join("、")
+                    }
+                };
+                let target_list = moving.then(|| {
+                    let mut list = div().flex().flex_col().gap(px(2.0)).p(px(4.0));
+                    for (i, g) in self.cfg.groups.iter().enumerate() {
+                        if i == group_idx {
+                            continue;
+                        }
+                        let selected = fate == TileFate::MoveTo(i);
+                        list = list.child(
+                            div()
+                                .id(SharedString::from(format!("del-grp-target-{i}")))
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(px(t.item_radius))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .cursor_pointer()
+                                .when(selected, |el| el.bg(t.hover_fill))
+                                .hover(move |s| s.bg(t.menu_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.modal = Some(ModalDialog::DeleteGroup {
+                                        group_idx,
+                                        fate: TileFate::MoveTo(i),
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(radio_dot(selected, t.accent))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_ellipsis()
+                                                        .text_size(px(13.0))
+                                                        .text_color(t.fg)
+                                                        .child(group_display_name(g)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(11.5))
+                                                        .text_color(t.fg_muted)
+                                                        .child(format!("{} 个磁贴", g.tiles.len())),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(11.5))
+                                                .text_color(t.fg_muted)
+                                                .child(tile_preview(g)),
+                                        ),
+                                ),
+                        );
+                    }
+                    div()
+                        .id("del-grp-target-list")
+                        .ml(px(26.0))
+                        .max_h(px(220.0))
+                        .overflow_y_scroll()
+                        .rounded(px(t.item_radius + 2.0))
+                        .border_1()
+                        .border_color(t.menu_border)
+                        .child(list)
+                });
+
+                let keep_card = if has_others {
+                    let next = if moving { fate } else { self.default_tile_fate(group_idx) };
+                    option_card(
+                        "del-grp-move",
+                        moving,
+                        t.accent,
+                        "移至其他分组".to_string(),
+                        format!("{count} 个磁贴会追加到所选分组末尾"),
+                        next,
+                    )
+                } else {
+                    option_card(
+                        "del-grp-keep",
+                        fate == TileFate::KeepUnnamed,
+                        t.accent,
+                        "保留磁贴".to_string(),
+                        "没有其他分组，磁贴保留在原位并改为未命名分组".to_string(),
+                        TileFate::KeepUnnamed,
+                    )
+                };
+                let delete_card = option_card(
+                    "del-grp-delete",
+                    fate == TileFate::Delete,
+                    danger,
+                    format!("连同 {count} 个磁贴一起删除"),
+                    "取消固定组内全部磁贴（不会卸载应用）".to_string(),
+                    TileFate::Delete,
+                );
+
+                let confirm_label = match fate {
+                    TileFate::MoveTo(i) => format!(
+                        "删除并移至「{}」",
+                        self.cfg.groups.get(i).map(group_display_name).unwrap_or_default()
+                    ),
+                    TileFate::KeepUnnamed => "删除分组".to_string(),
+                    TileFate::Delete => "全部删除".to_string(),
+                };
+                let confirm_bg = if fate == TileFate::Delete { danger } else { t.accent };
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    // 标题区：删除图标 + 标题 + 说明
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .size(px(36.0))
+                                    .rounded_full()
+                                    .bg(rgba(0xC42B1C22))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(fluent_icon("\u{E74D}", 16.0, danger)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(15.0))
+                                            .text_color(t.fg)
+                                            .child(format!("删除分组「{gname}」？")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(t.fg_muted)
+                                            .child(format!(
+                                                "此分组包含 {count} 个磁贴，删除后 6 秒内可撤销。"
+                                            )),
+                                    ),
+                            ),
+                    )
+                    // 磁贴去向选择
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(t.fg_muted)
+                                    .child("组内磁贴如何处理"),
+                            )
+                            .child(keep_card)
+                            .when_some(target_list, |el, list| el.child(list))
+                            .child(delete_card),
+                    )
+                    // 底部操作按钮
+                    .child(
+                        div()
+                            .pt(px(2.0))
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("del-grp-cancel")
+                                    .px(px(16.0))
+                                    .py(px(7.0))
+                                    .rounded(px(t.item_radius))
+                                    .bg(t.hover_fill)
+                                    .text_size(px(13.0))
+                                    .text_color(t.fg)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = None;
+                                        cx.notify();
+                                    }))
+                                    .child("取消"),
+                            )
+                            .child(
+                                div()
+                                    .id("del-grp-confirm")
+                                    .max_w(px(240.0))
+                                    .px(px(16.0))
+                                    .py(px(7.0))
+                                    .rounded(px(t.item_radius))
+                                    .bg(confirm_bg)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(13.0))
+                                    .text_color(rgba(0xFFFFFFFF))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.modal = None;
+                                        this.delete_group(group_idx, fate);
+                                        cx.notify();
+                                    }))
+                                    .child(confirm_label),
+                            ),
+                    )
+            }
+            ModalDialog::DeleteShortcut { name, target } => {
+                let target_del = target.clone();
+                let name_del = name.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .text_color(t.fg)
+                            .child(format!("删除快捷方式「{name}」？")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(t.fg_muted)
+                            .child("将把开始菜单中的该 .lnk 快捷方式移入回收站，不会卸载程序本身。"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("del-lnk-cancel")
+                                    .px(px(14.0))
+                                    .py(px(6.0))
+                                    .rounded(px(t.item_radius))
+                                    .bg(t.hover_fill)
+                                    .text_size(px(13.0))
+                                    .text_color(t.fg)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.modal = None;
+                                        cx.notify();
+                                    }))
+                                    .child("取消"),
+                            )
+                            .child(
+                                div()
+                                    .id("del-lnk-ok")
+                                    .px(px(14.0))
+                                    .py(px(6.0))
+                                    .rounded(px(t.item_radius))
+                                    .bg(rgba(0xC42B1CFF))
+                                    .text_size(px(13.0))
+                                    .text_color(rgba(0xFFFFFFFF))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.modal = None;
+                                        if move_to_recycle_bin(&target_del) {
+                                            this.refresh_catalog();
+                                            this.set_toast(format!(
+                                                "已将「{name_del}」快捷方式移入回收站"
+                                            ));
+                                        } else {
+                                            this.set_toast("删除失败（可能需要管理员权限）");
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("移入回收站"),
+                            ),
+                    )
+            }
+        };
+
+        Some(
+            div()
+                .id("modal-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000055))
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.modal = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("modal-card")
+                        .w(px(if is_wide_form {
+                            460.0
+                        } else if is_delete_group {
+                            400.0
+                        } else {
+                            340.0
+                        }))
+                        .p(px(18.0))
+                        .rounded(px(radius))
+                        .bg(t.menu_bg)
+                        .border_1()
+                        .border_color(t.menu_border)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(card_content),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// 渲染八方向透明边缘/角落拖拽缩放热区
+    fn render_resize_handles(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let edge_t = 5.0;
+        let corner_s = 10.0;
+        let mut handles: Vec<AnyElement> = Vec::with_capacity(8);
+
+        let make_handle = |id: &'static str, dir: ResizeDir, cursor: CursorStyle| {
+            div()
+                .id(id)
+                .absolute()
+                .cursor(cursor)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.begin_resize(dir);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+        };
+
+        handles.push(
+            make_handle("rsz-top", ResizeDir::Top, CursorStyle::ResizeUpDown)
+                .top_0()
+                .left(px(corner_s))
+                .right(px(corner_s))
+                .h(px(edge_t))
+                .into_any_element(),
+        );
+        handles.push(
+            make_handle("rsz-bottom", ResizeDir::Bottom, CursorStyle::ResizeUpDown)
+                .bottom_0()
+                .left(px(corner_s))
+                .right(px(corner_s))
+                .h(px(edge_t))
+                .into_any_element(),
+        );
+        handles.push(
+            make_handle("rsz-left", ResizeDir::Left, CursorStyle::ResizeLeftRight)
+                .left_0()
+                .top(px(corner_s))
+                .bottom(px(corner_s))
+                .w(px(edge_t))
+                .into_any_element(),
+        );
+        handles.push(
+            make_handle("rsz-right", ResizeDir::Right, CursorStyle::ResizeLeftRight)
+                .right_0()
+                .top(px(corner_s))
+                .bottom(px(corner_s))
+                .w(px(edge_t))
+                .into_any_element(),
+        );
+        handles.push(
+            make_handle("rsz-tl", ResizeDir::TopLeft, CursorStyle::ResizeUpLeftDownRight)
+                .top_0()
+                .left_0()
+                .w(px(corner_s))
+                .h(px(corner_s))
+                .into_any_element(),
+        );
+        handles.push(
+            make_handle("rsz-tr", ResizeDir::TopRight, CursorStyle::ResizeUpRightDownLeft)
+                .top_0()
+                .right_0()
+                .w(px(corner_s))
+                .h(px(corner_s))
+                .into_any_element(),
+        );
+        handles.push(
+            make_handle("rsz-bl", ResizeDir::BottomLeft, CursorStyle::ResizeUpRightDownLeft)
+                .bottom_0()
+                .left_0()
+                .w(px(corner_s))
+                .h(px(corner_s))
+                .into_any_element(),
+        );
+        handles.push(
+            make_handle("rsz-br", ResizeDir::BottomRight, CursorStyle::ResizeUpLeftDownRight)
+                .bottom_0()
+                .right_0()
+                .w(px(corner_s))
+                .h(px(corner_s))
+                .into_any_element(),
+        );
+        handles
+    }
+}
+
+impl Focusable for StartView {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for StartView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some((_, scale, _, frames)) = &mut self.reveal_pending {
+            if (window.scale_factor() as f64 - *scale).abs() < 0.01 {
+                *frames = frames.saturating_add(1);
+            }
+        }
+        let size = window.viewport_size();
+        let vw: f32 = size.width.into();
+        if vw > 100.0 {
+            self.last_window_width = vw;
+        }
+        let sf = window.scale_factor();
+        if (sf - self.last_scale_factor).abs() > 0.01 {
+            self.last_scale_factor = sf;
+            window.invalidate_character_coordinates();
+        }
+        let t = self.theme;
+        let radius = if t.win11_round { 8.0 } else { 0.0 };
+
+        let toast_el = self.toast.as_ref().map(|toast| {
+            let has_undo = toast.undo_groups.is_some();
+            div()
+                .id("toast-bar")
+                .absolute()
+                .bottom(px(14.0))
+                .right(px(18.0))
+                .occlude()
+                .px(px(14.0))
+                .py(px(8.0))
+                .rounded(px(if t.win11_round { 8.0 } else { 2.0 }))
+                .bg(t.menu_bg)
+                .border_1()
+                .border_color(t.menu_border)
+                .shadow_lg()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .text_size(px(12.5))
+                .text_color(t.fg)
+                .child(toast.message.clone())
+                .when(has_undo, |el| {
+                    el.child(
+                        div()
+                            .id("toast-undo-btn")
+                            .px(px(10.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(t.accent)
+                            .text_size(px(12.0))
+                            .text_color(rgba(0xFFFFFFFF))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.perform_undo();
+                                cx.stop_propagation();
+                                cx.notify();
+                            }))
+                            .child("撤销"),
+                    )
+                })
+                .child(
+                    div()
+                        .id("toast-close-btn")
+                        .px(px(4.0))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toast = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .child(fluent_icon("\u{E711}", 10.0, t.fg_muted)),
+                )
+        });
+
+        div()
+            .id("tile-start-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up_left))
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .rounded(px(radius))
+            .bg(t.window_bg)
+            .border_1()
+            .border_color(t.window_border)
+            .font_family("Microsoft YaHei UI")
+            .text_color(t.fg)
+            // 底层背景图片层（铺在内容下方）
+            .when_some(self.render_background_image(), |el, bg_img| el.child(bg_img))
+            // 主三栏内容
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .flex()
+                    .flex_row()
+                    .child(self.render_rail(cx))
+                    .when(!self.cfg.app_list_collapsed, |el| {
+                        el.child(self.render_app_list(window, cx))
+                    })
+                    .child(self.render_tiles_canvas(cx)),
+            )
+            // 浮层：拖拽跟随幽灵、右键/电源菜单、居中内联弹窗、撤销提示条、边缘拖拽热区
+            .when_some(self.render_drag_ghost(), |el, ghost| el.child(ghost))
+            .when_some(self.render_popup(cx), |el, pop| el.child(pop))
+            .when_some(self.render_modal(window, cx), |el, dlg| el.child(dlg))
+            .when_some(toast_el, |el, t_el| el.child(t_el))
+            .children(self.render_resize_handles(cx))
+    }
+}
+
+/// 根据起始矩形与当前鼠标屏幕物理坐标计算实时缩放后的窗口物理矩形
+fn compute_drag_resize_rect(sess: ResizeSession, cur: (i32, i32)) -> Rect32 {
+    let dx = cur.0 - sess.start_cursor.0;
+    let dy = cur.1 - sess.start_cursor.1;
+    let scale = sess.anchor.monitor.scale.max(0.5);
+    let min_w = (MIN_WIN_WIDTH * scale).round() as i32;
+    let min_h = (MIN_WIN_HEIGHT * scale).round() as i32;
+    let work = sess.anchor.monitor.work;
+
+    let mut l = sess.start_rect.l;
+    let mut t = sess.start_rect.t;
+    let mut r = sess.start_rect.r;
+    let mut b = sess.start_rect.b;
+
+    match sess.dir {
+        ResizeDir::Left | ResizeDir::TopLeft | ResizeDir::BottomLeft => {
+            l = (sess.start_rect.l + dx).clamp(work.l, sess.start_rect.r - min_w);
+        }
+        ResizeDir::Right | ResizeDir::TopRight | ResizeDir::BottomRight => {
+            r = (sess.start_rect.r + dx).clamp(sess.start_rect.l + min_w, work.r);
+        }
+        _ => {}
+    }
+    match sess.dir {
+        ResizeDir::Top | ResizeDir::TopLeft | ResizeDir::TopRight => {
+            t = (sess.start_rect.t + dy).clamp(work.t, sess.start_rect.b - min_h);
+        }
+        ResizeDir::Bottom | ResizeDir::BottomLeft | ResizeDir::BottomRight => {
+            b = (sess.start_rect.b + dy).clamp(sess.start_rect.t + min_h, work.b);
+        }
+        _ => {}
+    }
+    Rect32::new(l, t, r, b)
+}
+
+/// 从外部拖入或 `--pin` 路径推导合适的磁贴标题
+fn display_name_for_path(p: &Path) -> String {
+    if p.is_dir() {
+        p.file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| p.to_string_lossy().trim_end_matches('\\').to_string())
+    } else {
+        p.file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| p.to_string_lossy().into_owned())
+    }
+}
+
+fn short_folder_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| path.to_string())
+}
+
+/// 从网址或本地路径智能推导磁贴显示标题（对齐 C# `GuessTitle`）
+fn guess_title_from_target(target: &str) -> String {
+    let s = target.trim();
+    if let Some(rest) = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+    {
+        let host = rest
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or(s)
+            .trim_start_matches("www.");
+        if !host.is_empty() {
+            return host.to_string();
+        }
+    }
+    display_name_for_path(Path::new(s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_guess_title_from_target_and_env_expand() {
+        assert_eq!(
+            guess_title_from_target("https://www.github.com/GitNewIt/TileStart"),
+            "github.com"
+        );
+        assert_eq!(guess_title_from_target(r"C:\Tools\MyApp.exe"), "MyApp");
+        let expanded = crate::win32::shell::expand_env_vars("%SystemRoot%\\notepad.exe");
+        assert!(!expanded.contains("%SystemRoot%"));
+        assert!(expanded.to_ascii_lowercase().ends_with("notepad.exe"));
+    }
+}
