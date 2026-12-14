@@ -38,7 +38,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, FindWindowExW, GetMessageW, GetWindowThreadProcessId,
-    HHOOK, IsWindow, IsWindowVisible, KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED, MSLLHOOKSTRUCT,
+    HHOOK, IsWindow, IsWindowVisible, KBDLLHOOKSTRUCT, KillTimer, MSLLHOOKSTRUCT,
     MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW,
     TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN,
@@ -48,7 +48,8 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::core::{PCWSTR, w};
 
 const VK_MASK: u16 = 0xE8;
-const LLMHF_INJECTED: u32 = 0x1;
+/// `"TSKH"`：仅标识本程序自身 `SendInput` 注入的虚拟按键，兼容远程桌面注入的 Win 键
+const SELF_INJECT_TAG: usize = 0x5453_4B48;
 const REFRESH_MS: u32 = 10_000;
 
 /// 全局钩子共享状态（Win32 钩子回调无用户数据指针，需通过静态上下文访问）
@@ -233,8 +234,8 @@ unsafe extern "system" fn keyboard_proc(n_code: i32, w_param: WPARAM, l_param: L
     if n_code >= 0 {
         if let Some(s) = STATE.get() {
             let k = unsafe { *(l_param.0 as *const KBDLLHOOKSTRUCT) };
-            // 放行自己或系统注入的虚拟按键
-            if (k.flags.0 & LLKHF_INJECTED.0) == 0 {
+            // 仅放行本程序自身 SendInput 注入的按键，保留远程桌面等软件注入的 Win 键
+            if k.dwExtraInfo != SELF_INJECT_TAG {
                 let msg = w_param.0 as u32;
                 let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
                 let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
@@ -291,7 +292,7 @@ fn key_input(vk: u16, up: bool, extended: bool) -> INPUT {
                 wScan: 0,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: SELF_INJECT_TAG,
             },
         },
     }
@@ -306,9 +307,9 @@ unsafe extern "system" fn mouse_proc(n_code: i32, w_param: WPARAM, l_param: LPAR
     if let Some(s) = STATE.get() {
         if !s.stop.load(Ordering::Relaxed) {
             let m = unsafe { *(l_param.0 as *const MSLLHOOKSTRUCT) };
-            let injected = (m.flags & LLMHF_INJECTED) != 0;
 
-            if msg == WM_LBUTTONDOWN && !injected {
+            // 不过滤 LLMHF_INJECTED：本程序不注入鼠标事件，保留注入点击以兼容远程桌面控制（如 UU 远程等）
+            if msg == WM_LBUTTONDOWN {
                 if s.take_over_start_btn.load(Ordering::Relaxed) {
                     let hit = {
                         let guard = s.buttons.read();
@@ -327,7 +328,7 @@ unsafe extern "system" fn mouse_proc(n_code: i32, w_param: WPARAM, l_param: LPAR
                 let _ = s.tx.try_send(SystemEvent::GlobalMouseDown(m.pt.x, m.pt.y));
             } else if msg == WM_LBUTTONUP && s.swallow_up.swap(false, Ordering::Relaxed) {
                 return LRESULT(1);
-            } else if (msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) && !injected {
+            } else if msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN {
                 let _ = s.tx.try_send(SystemEvent::GlobalMouseDown(m.pt.x, m.pt.y));
             }
         }
