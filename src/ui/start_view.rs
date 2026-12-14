@@ -209,6 +209,15 @@ struct ResizeSession {
     anchor: ShowAnchor,
 }
 
+/// 磁贴区自定义滚动条滑块拖拽会话
+#[derive(Debug, Clone, Copy)]
+struct ScrollbarDrag {
+    /// 按下滑块时的窗口逻辑 Y 坐标
+    start_mouse_y: f32,
+    /// 按下滑块时的正向滚动偏移（0..=max_off）
+    start_scroll_y: f32,
+}
+
 /// 展平后的应用列表行（便于渲染与按索引滚动定位）
 enum ListRow {
     Header(String),
@@ -350,6 +359,8 @@ pub struct StartView {
     // 实时拖拽状态（磁贴 / 应用列表 / 分组）
     pending_drag: Option<PendingDrag>,
     active_drag: Option<ActiveDrag>,
+    /// 拖拽到下边缘顶底时按需推进的临时内容高度（初始为 0，平时不增加任何高度，避免滚动条跳动）
+    drag_scroll_target_h: f32,
 
     // 图标与动态磁贴/背景图缓存
     icons: IconCache,
@@ -371,6 +382,14 @@ pub struct StartView {
     // 悬停高亮状态
     hovered_tile: Option<(usize, usize)>,
     hovered_group: Option<usize>,
+    /// 鼠标是否位于右侧磁贴画布区域内（用于控制浅色滚动条显隐）
+    board_hovered: bool,
+    /// 鼠标是否悬停在磁贴区滚动条上
+    scrollbar_hovered: bool,
+    /// 正在按住磁贴区滚动条滑块拖动
+    scrollbar_drag: Option<ScrollbarDrag>,
+    /// 上一次渲染记录的磁贴画布纵向滚动偏移（用于检测滚轮变化并同步滚动条位置）
+    last_tiles_scroll_y: f32,
     /// 外部固定后短暂高亮的磁贴 ID
     highlight_tile_id: Option<(String, Instant)>,
 
@@ -596,6 +615,7 @@ impl StartView {
             letter_overlay: false,
             pending_drag: None,
             active_drag: None,
+            drag_scroll_target_h: 0.0,
             icons: IconCache::new(),
             live,
             popup: None,
@@ -610,6 +630,10 @@ impl StartView {
             _form_subs,
             hovered_tile: None,
             hovered_group: None,
+            board_hovered: false,
+            scrollbar_hovered: false,
+            scrollbar_drag: None,
+            last_tiles_scroll_y: 0.0,
             highlight_tile_id: None,
             resize_session: None,
             toast: None,
@@ -781,6 +805,33 @@ impl StartView {
                         }
                     } else if view.pending_drag.is_some() && !is_lbutton_down() {
                         view.pending_drag = None;
+                    }
+
+                    // 磁贴区滚动条滑块拖拽：窗口外继续跟随与防粘手松手兜底
+                    if view.scrollbar_drag.is_some() {
+                        if !is_lbutton_down() {
+                            view.scrollbar_drag = None;
+                            need_notify = true;
+                        } else if let (Some(hwnd), Some(anchor), Some(cur)) =
+                            (view.hwnd, view.current_anchor, cursor_pos())
+                        {
+                            if let Some(wrect) = window_fx::window_rect(hwnd) {
+                                let scale = anchor.monitor.scale.max(0.5) as f32;
+                                let win_y = (cur.1 - wrect.t) as f32 / scale;
+                                if view.update_tiles_scrollbar_drag(win_y) {
+                                    need_notify = true;
+                                }
+                            }
+                        }
+                    }
+
+                    // 监听磁贴画布滚动偏移变化（滚轮/惯性滚动时实时同步自绘滚动条滑块位置）
+                    if view.visible {
+                        let cur_sy: f32 = view.tiles_scroll.offset().y.into();
+                        if (cur_sy - view.last_tiles_scroll_y).abs() > 0.5 {
+                            view.last_tiles_scroll_y = cur_sy;
+                            need_notify = true;
+                        }
                     }
 
                     // 检查应用目录扫描结果
@@ -1318,6 +1369,10 @@ impl StartView {
         self.modal = None;
         self.hovered_tile = None;
         self.hovered_group = None;
+        self.board_hovered = false;
+        self.scrollbar_hovered = false;
+        self.scrollbar_drag = None;
+        self.drag_scroll_target_h = 0.0;
         self.resize_session = None;
         if let Some(hwnd) = self.hwnd {
             self.pending_win_op = Some(PendingWinOp::Hide { hwnd });
@@ -1940,7 +1995,66 @@ impl StartView {
         ((cx, cy), in_board)
     }
 
-    /// 拖拽期间鼠标靠近磁贴画布上下 48px 热区时自动平滑滚动
+    /// 判断当前拖拽光标是否位于磁贴画布区域内或紧邻上下边缘滚屏热区
+    fn is_drag_cursor_near_board(&self) -> bool {
+        let Some(ref drag) = self.active_drag else {
+            return false;
+        };
+        let win_pos = drag.cursor_win();
+        let bounds = self.tiles_scroll.bounds();
+        let bx: f32 = bounds.origin.x.into();
+        let bw: f32 = bounds.size.width.into();
+        if bw < 20.0 {
+            return true;
+        }
+        win_pos.0 >= bx - 24.0 && win_pos.0 <= bx + bw + 80.0
+    }
+
+    /// 计算磁贴区自定义垂直滚动条的几何参数：
+    /// 返回 `Some((viewport_h, max_off, track_pad, thumb_top, thumb_h))`，无需滚动时返回 `None`
+    fn tiles_scrollbar_metrics(&self) -> Option<(f32, f32, f32, f32, f32)> {
+        let bounds = self.tiles_scroll.bounds();
+        let vh: f32 = bounds.size.height.into();
+        let max_off: f32 = self.tiles_scroll.max_offset().y.into();
+        if vh < 40.0 || max_off <= 0.5 {
+            return None;
+        }
+        let track_pad = 6.0f32;
+        let track_h = (vh - track_pad * 2.0).max(20.0);
+        let content_h = vh + max_off;
+        let thumb_h = ((vh / content_h) * track_h).clamp(28.0, track_h);
+        let thumb_travel = (track_h - thumb_h).max(0.0);
+        // GPUI 的 ScrollHandle 向下滚动时 offset.y 为负值，范围 [-max_off, 0.0]
+        let scroll_y = (-f32::from(self.tiles_scroll.offset().y)).clamp(0.0, max_off);
+        let progress = (scroll_y / max_off).clamp(0.0, 1.0);
+        let thumb_top = track_pad + progress * thumb_travel;
+        Some((vh, max_off, track_pad, thumb_top, thumb_h))
+    }
+
+    /// 根据当前鼠标窗口逻辑 Y 坐标更新正在拖动的滚动条位置
+    fn update_tiles_scrollbar_drag(&mut self, mouse_y: f32) -> bool {
+        let Some(drag) = self.scrollbar_drag else {
+            return false;
+        };
+        let Some((vh, max_off, track_pad, _, thumb_h)) = self.tiles_scrollbar_metrics() else {
+            return false;
+        };
+        let track_h = (vh - track_pad * 2.0).max(20.0);
+        let thumb_travel = (track_h - thumb_h).max(1.0);
+        let dy = mouse_y - drag.start_mouse_y;
+        let next_scroll_y = (drag.start_scroll_y + dy / thumb_travel * max_off).clamp(0.0, max_off);
+        let cur = self.tiles_scroll.offset();
+        let cur_y: f32 = cur.y.into();
+        let target_offset_y = -next_scroll_y;
+        if (target_offset_y - cur_y).abs() < 0.5 {
+            return false;
+        }
+        self.tiles_scroll.set_offset(point(cur.x, px(target_offset_y)));
+        self.last_tiles_scroll_y = target_offset_y;
+        true
+    }
+
+    /// 拖拽期间鼠标靠近磁贴画布上下边缘热区（或拖出上下边界）时自动平滑滚动
     fn auto_scroll_board_during_drag(&mut self) -> bool {
         let Some(ref drag) = self.active_drag else {
             return false;
@@ -1951,15 +2065,19 @@ impl StartView {
         let by: f32 = bounds.origin.y.into();
         let bw: f32 = bounds.size.width.into();
         let bh: f32 = bounds.size.height.into();
-        if bw < 20.0 || bh < 60.0 || win_pos.0 < bx || win_pos.0 > bx + bw {
+        // 横向略微放宽边界，避免拖分组靠右下角边缘时中断自动滚屏
+        if bw < 20.0 || bh < 60.0 || win_pos.0 < bx - 24.0 || win_pos.0 > bx + bw + 80.0 {
             return false;
         }
         let local_y = win_pos.1 - by;
-        let zone = 48.0;
-        let delta = if local_y < zone && local_y > -zone {
-            8.0
-        } else if local_y > bh - zone && local_y < bh + zone {
-            -8.0
+        let zone = 56.0;
+        // 越靠近或超出边缘滚屏越快（4px ~ 12px/帧），确保既精准又能快速向下拖出新空间
+        let delta = if local_y < zone {
+            let ratio = ((zone - local_y) / zone).clamp(0.0, 1.0);
+            4.0 + 8.0 * ratio
+        } else if local_y > bh - zone {
+            let ratio = ((local_y - (bh - zone)) / zone).clamp(0.0, 1.0);
+            -(4.0 + 8.0 * ratio)
         } else {
             0.0
         };
@@ -1970,11 +2088,33 @@ impl StartView {
         let max_off = self.tiles_scroll.max_offset();
         let cur_y: f32 = cur.y.into();
         let max_y: f32 = max_off.y.into();
+
+        // 向下拖到边缘且已顶到当前画布底部时，仅按本次滚屏步长按需推进画布高度（绝不提前加高）
+        if delta < 0.0 && cur_y + delta < -max_y.max(0.0) - 0.5 {
+            let avail_w = self.board_avail_width();
+            let metrics = TileMetrics::from_config(&self.cfg);
+            let max_allowed_h = self
+                .active_drag
+                .as_ref()
+                .map(|d| d.max_downward_content_height(&self.cfg, avail_w, metrics))
+                .unwrap_or(0.0);
+            // 24.0 为 tiles-canvas-scroll 上下内边距（py(12.0) * 2）与容器默认底部余量之和
+            let desired_h = ((-cur_y - delta) + (bh - 24.0)).min(max_allowed_h);
+            if desired_h > self.drag_scroll_target_h + 0.5 {
+                self.drag_scroll_target_h = desired_h;
+                // 若当前已完全顶底，本帧先请求重绘撑开高度，下一帧（16ms）即可平滑继续下滚
+                if (-cur_y) >= max_y.max(0.0) - 0.5 {
+                    return true;
+                }
+            }
+        }
+
         let next_y = (cur_y + delta).clamp(-max_y.max(0.0), 0.0);
         if (next_y - cur_y).abs() < 0.5 {
             return false;
         }
         self.tiles_scroll.set_offset(point(cur.x, px(next_y)));
+        self.last_tiles_scroll_y = next_y;
         let (cpos, in_board) = self.board_content_pos(win_pos);
         let avail_w = self.board_avail_width();
         let max_avail_w = self.max_board_avail_width();
@@ -1996,6 +2136,7 @@ impl StartView {
 
     /// 提交当前拖拽并保存配置
     fn commit_active_drag(&mut self) {
+        self.drag_scroll_target_h = 0.0;
         let Some(mut drag) = self.active_drag.take() else {
             return;
         };
@@ -2114,6 +2255,7 @@ impl StartView {
     /// 取消当前拖拽并完整回滚所有磁贴与分组位置
     fn cancel_active_drag(&mut self) {
         self.pending_drag = None;
+        self.drag_scroll_target_h = 0.0;
         if let Some(drag) = self.active_drag.take() {
             let avail_w = self.board_avail_width();
             let metrics = TileMetrics::from_config(&self.cfg);
@@ -2143,6 +2285,17 @@ impl StartView {
         cx: &mut Context<Self>,
     ) {
         let pos: (f32, f32) = (event.position.x.into(), event.position.y.into());
+
+        // 0. 若正在拖动磁贴区滚动条滑块，优先驱动滚动
+        if self.scrollbar_drag.is_some() {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.scrollbar_drag = None;
+                cx.notify();
+            } else if self.update_tiles_scrollbar_drag(pos.1) {
+                cx.notify();
+            }
+            return;
+        }
 
         // 1. 若有待拖拽且左键已越过 5px 阈值，升级为正式实时拖拽
         if self.active_drag.is_none() {
@@ -2225,6 +2378,10 @@ impl StartView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.scrollbar_drag.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.active_drag.is_some() {
             self.commit_active_drag();
             cx.notify();
@@ -3032,10 +3189,17 @@ impl StartView {
             _ => None,
         };
 
+        // 仅在拖到下边缘顶底时通过 drag_scroll_target_h 按需推进高度；平时与刚开始拖拽时保持固定 +24px，不引起滚动条跳动
+        let content_h = canvas
+            .total_height
+            .max(hold_h)
+            .max(self.drag_scroll_target_h)
+            + 24.0;
+
         let mut container = div()
             .relative()
             .w(px(canvas.total_width))
-            .h(px(canvas.total_height.max(hold_h) + 24.0));
+            .h(px(content_h));
 
         for pg in &canvas.groups {
             let gi = pg.group_index;
@@ -3705,14 +3869,17 @@ impl StartView {
             container = container.child(group_box);
         }
 
-        div()
+        let scroll_view = div()
             .id("tiles-canvas-scroll")
             .track_scroll(&self.tiles_scroll)
-            .flex_1()
-            .h_full()
+            .size_full()
             .overflow_y_scroll()
             .px(px(20.0))
             .py(px(12.0))
+            .on_scroll(cx.listener(|_this, _, _, cx| {
+                // 滚轮滚动时立即通知重绘，保证右侧悬浮滚动条滑块零延迟同步
+                cx.notify();
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -3733,7 +3900,110 @@ impl StartView {
                     cx.notify();
                 }),
             )
-            .child(container)
+            .child(container);
+
+        // 仅当内容溢出需要滚动条，且鼠标位于磁贴区域内（或正在拖滑块/在磁贴区拖拽）时显示浅色悬浮滚动条
+        let show_scrollbar = self.board_hovered
+            || self.scrollbar_drag.is_some()
+            || (self.active_drag.is_some() && self.is_drag_cursor_near_board());
+        let scrollbar_el = if show_scrollbar {
+            self.tiles_scrollbar_metrics()
+                .map(|(vh, max_off, track_pad, thumb_top, thumb_h)| {
+                    let is_active = self.scrollbar_hovered || self.scrollbar_drag.is_some();
+                    let thumb_w = if is_active { 6.0 } else { 5.0 };
+                    let thumb_color = if is_active {
+                        t.scrollbar_thumb_hover
+                    } else {
+                        t.scrollbar_thumb
+                    };
+                    let track_h = (vh - track_pad * 2.0).max(20.0);
+                    let thumb_travel = (track_h - thumb_h).max(1.0);
+
+                    div()
+                        .id("tiles-canvas-scrollbar")
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .w(px(14.0))
+                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            if this.scrollbar_hovered != *hovered {
+                                this.scrollbar_hovered = *hovered;
+                                cx.notify();
+                            }
+                        }))
+                        // 点击轨道空白处直接跳转并允许按住继续拖动
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                let bounds = this.tiles_scroll.bounds();
+                                let by: f32 = bounds.origin.y.into();
+                                let win_y: f32 = ev.position.y.into();
+                                let local_y = win_y - by;
+                                let desired_top = (local_y - thumb_h * 0.5)
+                                    .clamp(track_pad, track_pad + thumb_travel);
+                                let progress = ((desired_top - track_pad) / thumb_travel)
+                                    .clamp(0.0, 1.0);
+                                let next_scroll_y = progress * max_off;
+                                let cur = this.tiles_scroll.offset();
+                                this.tiles_scroll
+                                    .set_offset(point(cur.x, px(-next_scroll_y)));
+                                this.last_tiles_scroll_y = -next_scroll_y;
+                                this.scrollbar_drag = Some(ScrollbarDrag {
+                                    start_mouse_y: win_y,
+                                    start_scroll_y: next_scroll_y,
+                                });
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id("tiles-canvas-scrollbar-thumb")
+                                .absolute()
+                                .right(px(3.0))
+                                .top(px(thumb_top))
+                                .w(px(thumb_w))
+                                .h(px(thumb_h))
+                                .rounded_full()
+                                .bg(thumb_color)
+                                // 按住滑块拖动：保持点击瞬间相对位置不变，避免跳动
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                        let win_y: f32 = ev.position.y.into();
+                                        let cur_scroll_y =
+                                            (-f32::from(this.tiles_scroll.offset().y)).max(0.0);
+                                        this.scrollbar_drag = Some(ScrollbarDrag {
+                                            start_mouse_y: win_y,
+                                            start_scroll_y: cur_scroll_y,
+                                        });
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                })
+        } else {
+            None
+        };
+
+        div()
+            .id("tiles-board-wrap")
+            .relative()
+            .flex_1()
+            .h_full()
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if this.board_hovered != *hovered {
+                    this.board_hovered = *hovered;
+                    if !*hovered {
+                        this.scrollbar_hovered = false;
+                    }
+                    cx.notify();
+                }
+            }))
+            .child(scroll_view)
+            .when_some(scrollbar_el, |el, sb| el.child(sb))
     }
 
     /// 渲染跟随鼠标的真实拖拽幽灵浮层（真实磁贴 / 应用图标+已固定角标 / 整组缩略卡片）

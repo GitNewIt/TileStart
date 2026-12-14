@@ -197,6 +197,54 @@ impl ActiveDrag {
             drag_y: d.drag_y,
         })
     }
+
+    /// 计算本次拖拽允许向下滚屏扩展的最大内容高度（避免无限滚出多余空白导致松手回弹跳动）
+    pub fn max_downward_content_height(
+        &self,
+        cfg: &AppConfig,
+        avail_w: f32,
+        metrics: TileMetrics,
+    ) -> f32 {
+        let canvas = layout_groups_canvas(
+            &cfg.groups,
+            avail_w,
+            metrics,
+            self.tile_layout_hint(cfg),
+            self.group_layout_hint(),
+        );
+        let pitch = metrics.pitch();
+        match self {
+            ActiveDrag::Group(d) => {
+                let col = cfg
+                    .groups
+                    .get(d.group_idx)
+                    .and_then(|g| g.column)
+                    .unwrap_or(d.orig_column as i32) as usize;
+                let has_others_in_col = canvas
+                    .groups
+                    .iter()
+                    .any(|pg| pg.column == col && pg.group_index != d.group_idx);
+                if !has_others_in_col {
+                    return canvas.total_height;
+                }
+                let col_bottom = canvas
+                    .groups
+                    .iter()
+                    .filter(|pg| pg.column == col && pg.group_index != d.group_idx)
+                    .map(|pg| pg.y + pg.height)
+                    .fold(0.0f32, f32::max);
+                let all_other_bottom = canvas
+                    .groups
+                    .iter()
+                    .filter(|pg| pg.group_index != d.group_idx)
+                    .map(|pg| pg.y + pg.height)
+                    .fold(0.0f32, f32::max);
+                let max_y = col_bottom.max(all_other_bottom) + GROUP_DROP_MAX_GAP_ROWS * pitch;
+                (max_y + d.ghost_size.1).max(canvas.total_height)
+            }
+            ActiveDrag::Tile(_) => canvas.total_height + GROUP_DROP_MAX_GAP_ROWS * pitch,
+        }
+    }
 }
 
 /// 在所有分组中按 ID 查找磁贴的 `(group_idx, tile_idx)`
@@ -1399,6 +1447,13 @@ fn live_place_group(
         .filter(|pg| pg.column == col && pg.group_index != d.group_idx)
         .map(|pg| pg.y + pg.height)
         .fold(0.0f32, f32::max);
+    // 同时参考全局其他栏的最底端，避免较短栏内的分组无法拖到其他栏下方并触发滚屏
+    let all_other_bottom = canvas
+        .groups
+        .iter()
+        .filter(|pg| pg.group_index != d.group_idx)
+        .map(|pg| pg.y + pg.height)
+        .fold(0.0f32, f32::max);
     // 允许把分组放到本栏最后一个分组下方并留出间距（至多 GROUP_DROP_MAX_GAP_ROWS 行），
     // 而不是强制紧贴；本栏没有其他分组时仍置顶
     let has_others_in_col = canvas
@@ -1406,7 +1461,7 @@ fn live_place_group(
         .iter()
         .any(|pg| pg.column == col && pg.group_index != d.group_idx);
     let max_y = if has_others_in_col {
-        col_bottom + GROUP_DROP_MAX_GAP_ROWS * pitch
+        col_bottom.max(all_other_bottom) + GROUP_DROP_MAX_GAP_ROWS * pitch
     } else {
         0.0
     };
@@ -2124,5 +2179,54 @@ mod tests {
             assert_eq!(w.1, seen[0].1, "磁贴列跳动：{seen:?}");
             assert!((w.2 - seen[0].2).abs() < 0.5, "新分组位置跳动：{seen:?}");
         }
+    }
+
+    /// 较短栏内的分组向下拖动时，不应被本栏较矮的分组卡在半空，应允许继续拖到全局最底部分组下方
+    #[test]
+    fn test_group_drag_down_beyond_taller_column_bottom() {
+        let mut cfg = AppConfig::default();
+        // 第 0 栏很长（3 个分组堆叠），第 1 栏较短（1 个上方分组 + 1 个待向下拖动的分组）
+        let mut tall = TileGroup::new("Tall");
+        tall.column = Some(0);
+        for i in 0..12 {
+            tall.tiles.push(Tile::new_app(format!("T{i}"), format!("t{i}.exe"), TileSize::Medium));
+        }
+        cfg.groups = vec![tall, medium_group("Top", 1), medium_group("Mover", 1)];
+        let metrics = TileMetrics::from_config(&cfg);
+        let pitch = metrics.pitch();
+        let avail = 900.0;
+        let c0 = layout_groups_canvas(&cfg.groups, avail, metrics, None, None);
+        let tall_bottom = c0.groups[0].y + c0.groups[0].height;
+        let mover = &c0.groups[2];
+
+        let start = (mover.x + 40.0, mover.y + 16.0);
+        let pending = PendingDrag::Group {
+            group_idx: 2,
+            start_pos: start,
+            grab_offset: (40.0, 16.0),
+        };
+        let mut drag = start_drag(pending, start, &mut cfg, avail, metrics).unwrap();
+        // 拖到第 0 栏最底端再往下 3 行处
+        let target_cursor_y = 16.0 + tall_bottom + 3.0 * pitch;
+        update_drag(
+            &mut drag,
+            &mut cfg,
+            avail,
+            1400.0,
+            metrics,
+            (mover.x + 40.0, target_cursor_y),
+            true,
+            false,
+        );
+        finish_drag(drag, &mut cfg, avail, metrics, true);
+
+        let c1 = layout_groups_canvas(&cfg.groups, avail, metrics, None, None);
+        assert_eq!(c1.groups[2].column, 1);
+        assert!(
+            c1.groups[2].y >= tall_bottom + 2.0 * pitch - 0.5,
+            "分组未能拖过较长栏底部：y = {}, tall_bottom = {}",
+            c1.groups[2].y,
+            tall_bottom
+        );
     }
 }

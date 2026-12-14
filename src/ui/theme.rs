@@ -27,6 +27,9 @@ pub struct ThemePalette {
     pub tile_hover_bg: Rgba,
     pub tile_hover_border: Rgba,
     pub drop_fill: Rgba,
+    /// 磁贴区悬浮滚动条浅色滑块（常规态 / 悬停与拖拽态）
+    pub scrollbar_thumb: Rgba,
+    pub scrollbar_thumb_hover: Rgba,
     pub tile_radius: f32,
     pub item_radius: f32,
     pub acrylic_tint_abgr: u32,
@@ -149,6 +152,14 @@ impl ThemePalette {
             (tile_hover_bg, tile_hover_border)
         };
 
+        let (scrollbar_thumb, scrollbar_thumb_hover) = if is_light {
+            // 浅色主题下采用极浅灰半透明滑块，保证不抢视觉焦点
+            (rgba(0x00000024), rgba(0x00000042))
+        } else {
+            // 深色主题下采用极浅白半透明滑块
+            (rgba(0xFFFFFF24), rgba(0xFFFFFF42))
+        };
+
         Self {
             win11_round,
             is_fill_layout,
@@ -170,6 +181,8 @@ impl ThemePalette {
             tile_hover_bg,
             tile_hover_border,
             drop_fill,
+            scrollbar_thumb,
+            scrollbar_thumb_hover,
             tile_radius: if win11_round { 6.0 } else { 0.0 },
             item_radius: if win11_round { 4.0 } else { 0.0 },
             acrylic_tint_abgr,
