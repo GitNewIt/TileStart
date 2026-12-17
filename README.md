@@ -81,7 +81,7 @@ build.ps1          发布打包脚本
 
 ## 配置
 
-配置保存在 `%APPDATA%\TileStart\config.json`，所有选项都可在设置中心修改。出错日志在同目录的 `error.log`，固定桌面等位置的快捷方式时会在同目录的 `Shortcuts` 文件夹保存一份副本，删除原快捷方式不影响磁贴。
+配置保存在 `%APPDATA%\TileStart\config.json`，所有选项都可在设置中心修改。出错日志在同目录的 `error.log`，固定快捷方式时会在同目录的 `Shortcuts` 文件夹保存一份副本，删除原快捷方式不影响磁贴。
 
 ## 已知限制
 

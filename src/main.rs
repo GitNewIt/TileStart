@@ -76,7 +76,7 @@ fn main() {
 
     // 加载与 C# 版兼容的配置
     let mut cfg = ConfigStore::load();
-    // 旧版本磁贴可能直接指向桌面快捷方式，趁原文件还在补存一份副本
+    // 趁原快捷方式还在，为旧版本固定的磁贴补存副本，并同步更新开始菜单快捷方式的备份
     if shortcut::migrate_tiles(&mut cfg) {
         ConfigStore::save(&cfg);
     }

@@ -123,6 +123,8 @@ pub fn launch_with_options(
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             }
+            // 开始菜单快捷方式已被删除时改用备份（涉及磁盘访问，放在后台线程判断）
+            let target_owned = crate::shortcut::resolve_target(&target_owned);
             if let Err(reason) = launch_blocking(
                 &target_owned,
                 args_owned.as_deref(),

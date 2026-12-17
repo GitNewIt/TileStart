@@ -5,6 +5,7 @@
 //! - 自动翻转 bottom-up DIB 位图，兼容预乘与直通 Alpha
 //! - 将位图封装为 `Arc<gpui::RenderImage>` 并做内存缓存，供磁贴与应用列表直接零拷贝渲染
 
+use crate::shortcut::resolve_target;
 use crate::win32::shell::to_wide;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use gpui::RenderImage;
@@ -151,7 +152,8 @@ fn worker_loop(
             pending.write().remove(&key);
             continue;
         }
-        let img = load_icon_render_image(&path, size);
+        // 缓存键仍用原路径；仅提取图标时在原快捷方式已被删除的情况下改读备份
+        let img = load_icon_render_image(&resolve_target(&path), size);
         if let Some(ref ri) = img {
             by_target.write().insert(target_key, Arc::clone(ri));
         }

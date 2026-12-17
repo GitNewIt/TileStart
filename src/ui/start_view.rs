@@ -14,7 +14,7 @@ use crate::layout::{
     lift_groups_below_shrunk, normalize_group_widths,
 };
 use crate::live::{LiveTileManager, weekday_zh};
-use crate::shortcut::persist_target;
+use crate::shortcut::{persist_target, resolve_target};
 use crate::ui::drag::{
     ActiveDrag, PendingDrag, finish_drag, start_drag, tick_drag_timers, update_drag,
 };
@@ -1434,7 +1434,15 @@ impl StartView {
         })
     }
 
-    /// 固定应用到指定分组（或第一个分组），返回新建磁贴 ID
+    /// 未指定分组时新磁贴的默认落点：当前画布右下角的分组（没有分组时返回 0）
+    fn default_pin_group(&self) -> usize {
+        let metrics = TileMetrics::from_config(&self.cfg);
+        layout_groups_canvas(&self.cfg.groups, self.board_avail_width(), metrics, None, None)
+            .bottom_right_group()
+            .unwrap_or(0)
+    }
+
+    /// 固定应用到指定分组（未指定则为右下角的分组），返回新建磁贴 ID
     ///
     /// 桌面等位置的快捷方式会先存一份副本，避免原文件被删除后磁贴失效
     fn pin_app(&mut self, name: String, target: String, group_idx: Option<usize>) -> String {
@@ -1443,7 +1451,7 @@ impl StartView {
         }
         let gi = group_idx
             .filter(|&i| i < self.cfg.groups.len())
-            .unwrap_or(0);
+            .unwrap_or_else(|| self.default_pin_group());
         let tile = Tile::new_app(name.clone(), persist_target(target), TileSize::Medium);
         let id = tile.id.clone();
         self.cfg.groups[gi].tiles.push(tile);
@@ -1491,7 +1499,7 @@ impl StartView {
         }
     }
 
-    /// 添加动态磁贴（时钟 / 日历 / 系统监视 / 照片）
+    /// 添加动态磁贴（时钟 / 日历 / 系统监视 / 照片）到右下角的分组
     fn add_live_tile(&mut self, kind: TileKind) {
         if self.cfg.groups.is_empty() {
             self.cfg.groups.push(TileGroup::new("新分组"));
@@ -1499,7 +1507,8 @@ impl StartView {
         let tile = Tile::new_live(kind);
         let id = tile.id.clone();
         let title = tile.title.clone();
-        self.cfg.groups[0].tiles.push(tile);
+        let gi = self.default_pin_group();
+        self.cfg.groups[gi].tiles.push(tile);
         self.save_config();
         let _ = self.live.tick_second(&self.cfg);
         self.highlight_tile_id = Some((id, Instant::now()));
@@ -2174,6 +2183,14 @@ impl StartView {
         // 避免 finish_drag 用旧宽度布局时把新列夹回原最后一栏。
         if committed {
             self.ensure_width_for_groups();
+        }
+        // 从应用列表拖入的新磁贴不经过 pin_app，在此补存开始菜单快捷方式备份（路径不变，忽略返回值）
+        if let ActiveDrag::Tile(d) = &drag {
+            if committed && d.is_new && !d.already_pinned {
+                if let Some(target) = d.ghost_tile.target.clone() {
+                    let _ = persist_target(target);
+                }
+            }
         }
         let final_avail_w = self.board_avail_width();
         if let Some(msg) = finish_drag(drag, &mut self.cfg, final_avail_w, metrics, committed) {
@@ -4755,7 +4772,8 @@ impl StartView {
                             this.open_tile_launch_settings(group_idx, tile_idx, window, cx);
                         }),
                     ));
-                    if let Some(p) = tile.target.clone() {
+                    // 原快捷方式已被删除时，「打开文件位置」等操作改为针对备份
+                    if let Some(p) = tile.target.as_deref().map(resolve_target) {
                         let p_admin = p.clone();
                         let a_admin = tile.arguments.clone();
                         let d_admin = tile.working_directory.clone();
@@ -6001,6 +6019,10 @@ impl StartView {
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.modal = None;
+                                        // 已固定的应用删除前再同步一次备份，保证磁贴之后仍能打开
+                                        if this.is_target_pinned(&target_del) {
+                                            let _ = persist_target(target_del.clone());
+                                        }
                                         if move_to_recycle_bin(&target_del) {
                                             this.refresh_catalog();
                                             this.set_toast(format!(

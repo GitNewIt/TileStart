@@ -1,8 +1,14 @@
 //! 磁贴快捷方式副本管理
 //!
 //! 磁贴只保存目标路径。如果直接指向桌面上的 `.lnk`，用户清理桌面后磁贴就会失效。
-//! 因此固定时把快捷方式复制到 `%APPDATA%\TileStart\Shortcuts`，磁贴改为指向这份副本；
+//! 因此固定时把快捷方式复制到 `%APPDATA%\TileStart\Shortcuts`；
 //! 复制整个文件可原样保留启动参数、工作目录、图标与「以管理员身份运行」等属性。
+//!
+//! 按来源分两种处理方式：
+//! - 桌面等普通位置：磁贴直接改为指向副本（见 [`persist_target`]）
+//! - 开始菜单：磁贴仍指向原路径，副本只作备份，原文件丢失时才启用（见 [`resolve_target`]）。
+//!   因为应用列表靠原路径判断「是否已固定」，且软件升级时安装程序可能更新原快捷方式，
+//!   一直使用副本会停留在旧版本程序上。
 //!
 //! 副本不会随「取消固定」删除：取消固定可以撤销，用户也可能恢复旧的 config.json，
 //! 而单个快捷方式通常只有几 KB。
@@ -12,7 +18,7 @@ use crate::config::{AppConfig, ConfigStore, TileKind, log_error};
 use crate::win32::shell::expand_env_vars;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// 快捷方式副本目录：`%APPDATA%\TileStart\Shortcuts`
 fn store_dir() -> PathBuf {
@@ -59,12 +65,54 @@ fn store_copy(src: &Path, dir: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// 把可能被用户删除的快捷方式目标转换为副本路径，其余目标原样返回
+/// 计算开始菜单快捷方式对应的备份路径；不在 `roots` 内的路径返回 `None`
 ///
-/// 不处理的情况：
-/// - 非快捷方式（exe、文件夹、网址、`shell:AppsFolder\...` 等）或文件已不存在
-/// - 开始菜单中的快捷方式：由安装程序维护，且应用列表靠原路径判断「是否已固定」
-/// - 已经位于副本目录中的快捷方式
+/// 备份路径由原路径直接推导（`StartMenu\<根目录序号>\<相对路径>`），因此无需在配置中额外记录。
+/// 根目录序号用于区分「公共」与「当前用户」开始菜单里的同名快捷方式。
+fn start_menu_backup_path(src: &Path, roots: &[PathBuf], store: &Path) -> Option<PathBuf> {
+    // 含 `..` 的路径可能跳出备份目录，不处理
+    if src.components().any(|c| c == Component::ParentDir) {
+        return None;
+    }
+    let (idx, root) = roots.iter().enumerate().find(|(_, r)| is_under(src, r))?;
+    // 大小写可能与根目录不一致，不能用区分大小写的 strip_prefix，改为跳过相同段数
+    let relative: PathBuf = src.components().skip(root.components().count()).collect();
+    Some(store.join("StartMenu").join(idx.to_string()).join(relative))
+}
+
+/// 将 `src` 备份到 `dest`，内容未变化时不重复写盘
+fn sync_backup(src: &Path, dest: &Path) -> io::Result<()> {
+    let content = fs::read(src)?;
+    if fs::read(dest).is_ok_and(|old| old == content) {
+        return Ok(());
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(dest, content)
+}
+
+/// 返回实际可用的目标：开始菜单快捷方式已被删除且存在备份时返回备份路径，其余原样返回
+///
+/// 涉及磁盘访问，应在后台线程或低频操作中调用，不要放进每帧渲染。
+pub fn resolve_target(target: &str) -> String {
+    let expanded = expand_env_vars(target.trim());
+    let src = Path::new(&expanded);
+    if !is_shortcut_file(src) || src.exists() {
+        return target.to_string();
+    }
+    start_menu_backup_path(src, &start_menu_roots(), &store_dir())
+        .filter(|backup| backup.is_file())
+        .map(|backup| backup.to_string_lossy().into_owned())
+        .unwrap_or_else(|| target.to_string())
+}
+
+/// 为磁贴目标保存快捷方式副本，返回磁贴应当记录的目标路径
+///
+/// - 开始菜单中的快捷方式：保存或更新备份，仍返回原路径
+/// - 其他位置的快捷方式：返回副本路径
+/// - 已在副本目录中、文件已不存在，或不是快捷方式（exe、文件夹、网址、
+///   `shell:AppsFolder\...` 等）：原样返回
 ///
 /// 复制失败时记录日志并沿用原路径，保证固定操作本身仍然成功。
 pub fn persist_target(target: String) -> String {
@@ -74,7 +122,13 @@ pub fn persist_target(target: String) -> String {
         return target;
     }
     let dir = store_dir();
-    if is_under(src, &dir) || start_menu_roots().iter().any(|root| is_under(src, root)) {
+    if is_under(src, &dir) {
+        return target;
+    }
+    if let Some(backup) = start_menu_backup_path(src, &start_menu_roots(), &dir) {
+        if let Err(err) = sync_backup(src, &backup) {
+            log_error(&format!("备份开始菜单快捷方式失败: {expanded} ({err})"));
+        }
         return target;
     }
     match store_copy(src, &dir) {
@@ -86,7 +140,7 @@ pub fn persist_target(target: String) -> String {
     }
 }
 
-/// 启动时为旧版本固定的磁贴补存副本（仅限原快捷方式仍存在的），返回配置是否有改动
+/// 启动时为已有磁贴补存或更新副本（仅限原快捷方式仍存在的），返回配置是否有改动
 pub fn migrate_tiles(cfg: &mut AppConfig) -> bool {
     let mut changed = false;
     for tile in cfg.groups.iter_mut().flat_map(|g| g.tiles.iter_mut()) {
@@ -139,6 +193,38 @@ mod tests {
     }
 
     #[test]
+    fn test_start_menu_backup_path_and_sync() {
+        let root = std::env::temp_dir().join(format!("tilestart_backup_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = root.join("Shortcuts");
+        let roots = [root.join("Common"), root.join("User")];
+        fs::create_dir_all(roots[1].join("工具")).unwrap();
+        let src = roots[1].join("工具").join("a.lnk");
+        fs::write(&src, b"v1").unwrap();
+
+        // 路径大小写不同也应映射到同一根目录
+        let lower = PathBuf::from(src.to_string_lossy().to_lowercase());
+        let expected = store.join("StartMenu").join("1").join("工具").join("a.lnk");
+        assert_eq!(start_menu_backup_path(&src, &roots, &store), Some(expected.clone()));
+        assert_eq!(start_menu_backup_path(&lower, &roots, &store), Some(expected.clone()));
+        // 公共与用户开始菜单的同名快捷方式互不覆盖
+        let common = roots[0].join("工具").join("a.lnk");
+        assert_ne!(start_menu_backup_path(&common, &roots, &store), Some(expected.clone()));
+        // 开始菜单之外、含 `..` 的路径不处理
+        assert_eq!(start_menu_backup_path(&root.join("b.lnk"), &roots, &store), None);
+        let escape = roots[1].join("..").join("b.lnk");
+        assert_eq!(start_menu_backup_path(&escape, &roots, &store), None);
+
+        // 安装程序更新原快捷方式后，备份随之更新；原文件删除后备份仍在
+        sync_backup(&src, &expected).unwrap();
+        fs::write(&src, b"v2").unwrap();
+        sync_backup(&src, &expected).unwrap();
+        fs::remove_file(&src).unwrap();
+        assert_eq!(fs::read(&expected).unwrap(), b"v2");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn test_persist_target_keeps_non_shortcuts() {
         for t in [
             r"C:\Windows\explorer.exe",
@@ -147,6 +233,7 @@ mod tests {
             r"C:\不存在\a.lnk",
         ] {
             assert_eq!(persist_target(t.to_string()), t);
+            assert_eq!(resolve_target(t), t);
         }
     }
 

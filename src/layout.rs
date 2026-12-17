@@ -433,6 +433,16 @@ impl GroupsCanvasLayout {
         list.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         list
     }
+
+    /// 右下角的分组：最右一个有分组的栏中位置最靠下的那个（没有任何分组时返回 `None`）
+    ///
+    /// 它下方没有其他分组，新磁贴追加进去即使撑高分组，也不会挤动别的分组。
+    pub fn bottom_right_group(&self) -> Option<usize> {
+        self.groups
+            .iter()
+            .max_by(|a, b| a.column.cmp(&b.column).then(a.y.total_cmp(&b.y)))
+            .map(|pg| pg.group_index)
+    }
 }
 
 
@@ -843,6 +853,26 @@ mod tests {
         let g0_bottom = fin.groups[0].y + fin.groups[0].height;
         assert!((fin.groups[1].y - g0_bottom).abs() < 0.5);
         assert!((fin.groups[1].y - before.groups[1].y).abs() < 0.5);
+    }
+
+    /// 右下角分组 = 最右栏中最靠下的分组，与分组在列表中的先后顺序、其他栏的高度无关
+    #[test]
+    fn test_bottom_right_group() {
+        let metrics = TileMetrics::from_config(&AppConfig::default());
+        let at = |col: i32, row: i32| {
+            let mut g = TileGroup::new("G");
+            g.column = Some(col);
+            g.row = Some(row);
+            g
+        };
+        // 左栏最靠下的分组（索引 3）比右栏更低，但仍应选右栏底部的索引 1
+        let groups = vec![at(0, 0), at(1, 6), at(1, 0), at(0, 20)];
+        let wide = metrics.group_column_width(metrics.group_cells) * 2.0;
+        let canvas = layout_groups_canvas(&groups, wide, metrics, None, None);
+        assert_eq!(canvas.bottom_right_group(), Some(1));
+
+        let empty = layout_groups_canvas(&[], wide, metrics, None, None);
+        assert_eq!(empty.bottom_right_group(), None);
     }
 
     /// 移入的磁贴从最后一行之后按顺序放置，不回填前面行的空缺
