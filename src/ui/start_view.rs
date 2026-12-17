@@ -14,6 +14,7 @@ use crate::layout::{
     lift_groups_below_shrunk, normalize_group_widths,
 };
 use crate::live::{LiveTileManager, weekday_zh};
+use crate::shortcut::persist_target;
 use crate::ui::drag::{
     ActiveDrag, PendingDrag, finish_drag, start_drag, tick_drag_timers, update_drag,
 };
@@ -1434,6 +1435,8 @@ impl StartView {
     }
 
     /// 固定应用到指定分组（或第一个分组），返回新建磁贴 ID
+    ///
+    /// 桌面等位置的快捷方式会先存一份副本，避免原文件被删除后磁贴失效
     fn pin_app(&mut self, name: String, target: String, group_idx: Option<usize>) -> String {
         if self.cfg.groups.is_empty() {
             self.cfg.groups.push(TileGroup::new("新分组"));
@@ -1441,7 +1444,7 @@ impl StartView {
         let gi = group_idx
             .filter(|&i| i < self.cfg.groups.len())
             .unwrap_or(0);
-        let tile = Tile::new_app(name.clone(), target, TileSize::Medium);
+        let tile = Tile::new_app(name.clone(), persist_target(target), TileSize::Medium);
         let id = tile.id.clone();
         self.cfg.groups[gi].tiles.push(tile);
         self.save_config();
@@ -1804,7 +1807,8 @@ impl StartView {
                 tile_idx,
                 run_as_admin,
             } => {
-                let target_txt = self.form_target_input.read(cx).text().trim().to_string();
+                let target_txt =
+                    persist_target(self.form_target_input.read(cx).text().trim().to_string());
                 let args_txt = self.form_args_input.read(cx).text().trim().to_string();
                 let dir_txt = self.form_workdir_input.read(cx).text().trim().to_string();
                 let icon_txt = self.form_icon_input.read(cx).text().trim().to_string();

@@ -8,6 +8,7 @@ use crossbeam_channel::Sender;
 use parking_lot::Mutex;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -23,8 +24,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent,
-    WaitForSingleObject,
+    CREATE_NO_WINDOW, CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW,
+    SetEvent, WaitForSingleObject,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
@@ -423,22 +424,34 @@ pub fn power_sleep() {
     }
 }
 
+/// 静默调用系统 `shutdown.exe`
+///
+/// `shutdown.exe` 是控制台程序，而本程序（release）是没有控制台的 GUI 进程，
+/// 直接 spawn 时系统会为它新建一个终端窗口并一闪而过；
+/// 必须带上 `CREATE_NO_WINDOW` 才不会出现窗口。
+fn run_shutdown(args: &[&str]) {
+    if let Err(err) = std::process::Command::new("shutdown.exe")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .spawn()
+    {
+        log_error(&format!("执行 shutdown.exe {args:?} 失败: {err}"));
+    }
+}
+
+/// 注销当前用户
 pub fn power_sign_out() {
-    let _ = std::process::Command::new("shutdown.exe")
-        .args(["/l"])
-        .spawn();
+    run_shutdown(&["/l"]);
 }
 
+/// 立即关机
 pub fn power_shutdown() {
-    let _ = std::process::Command::new("shutdown.exe")
-        .args(["/s", "/t", "0"])
-        .spawn();
+    run_shutdown(&["/s", "/t", "0"]);
 }
 
+/// 立即重启
 pub fn power_restart() {
-    let _ = std::process::Command::new("shutdown.exe")
-        .args(["/r", "/t", "0"])
-        .spawn();
+    run_shutdown(&["/r", "/t", "0"]);
 }
 
 /// 读取注册表 DWORD 值

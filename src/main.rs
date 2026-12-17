@@ -11,6 +11,7 @@ mod config;
 mod icon;
 mod layout;
 mod live;
+mod shortcut;
 mod ui;
 mod updater;
 mod win32;
@@ -74,7 +75,11 @@ fn main() {
     };
 
     // 加载与 C# 版兼容的配置
-    let cfg = ConfigStore::load();
+    let mut cfg = ConfigStore::load();
+    // 旧版本磁贴可能直接指向桌面快捷方式，趁原文件还在补存一份副本
+    if shortcut::migrate_tiles(&mut cfg) {
+        ConfigStore::save(&cfg);
+    }
 
     // 启动底层 Win 键 / 任务栏开始按钮钩子与 UIA 定位线程
     win32::hook::start_hooks(

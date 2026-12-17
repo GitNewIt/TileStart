@@ -192,7 +192,8 @@ pub fn scan_catalog() -> CatalogResult {
     CatalogResult { roots, all_apps }
 }
 
-fn start_menu_roots() -> Vec<PathBuf> {
+/// 公共与当前用户的开始菜单 Programs 目录
+pub fn start_menu_roots() -> Vec<PathBuf> {
     let mut list = Vec::new();
     if let Some(pd) = std::env::var_os("ProgramData") {
         list.push(
