@@ -68,6 +68,7 @@
   "image_files": "圖片檔案",
   "all_files": "所有檔案",
   "tray_tip": "TileStart - 按一下 Win 鍵或系統匣開啟",
+  "ipc_failed": "無法將要求傳送到執行中的 TileStart。請從系統匣結束 TileStart，重新啟動後再試。",
   "pin_verb": "固定到 TileStart 開始畫面",
   "tray_update": "更新到 v{0}…",
   "about_updates": "關於與更新…",

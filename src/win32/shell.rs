@@ -25,8 +25,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW,
-    SetEvent, WaitForSingleObject,
+    CREATE_NO_WINDOW, CreateMutexExW, SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
@@ -593,7 +592,19 @@ pub struct SingleInstanceGuard {
 }
 
 const MUTEX_NAME: PCWSTR = w!("TileStart.SingleInstance.Mutex");
-const SHOW_EVENT_NAME: PCWSTR = w!("TileStart.Show.Event");
+
+fn report_ipc_error(error: &dyn std::fmt::Display, background: bool) {
+    log_error(&format!("TileStart 实例通信失败：{error}"));
+    if background {
+        return;
+    }
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    tr::activate(&crate::config::ConfigStore::load().language);
+    let message = to_wide(tr::ipc_failed());
+    unsafe {
+        let _ = MessageBoxW(None, PCWSTR(message.as_ptr()), w!("TileStart"), MB_OK | MB_ICONERROR);
+    }
+}
 
 /// 尝试获取单实例锁；若已有实例运行则返回 `None`
 pub fn acquire_single_instance(
@@ -603,37 +614,33 @@ pub fn acquire_single_instance(
     background: bool,
 ) -> Option<SingleInstanceGuard> {
     unsafe {
-        let mutex = CreateMutexW(None, true, MUTEX_NAME).ok()?;
+        // 仅用互斥体的存在判断主实例，无需修改权限或取得所有权。
+        let mutex = match CreateMutexExW(None, MUTEX_NAME, 0, SYNCHRONIZATION_SYNCHRONIZE.0) {
+            Ok(handle) => handle,
+            Err(e) => {
+                report_ipc_error(&e, background);
+                return None;
+            }
+        };
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Some(path) = pin_arg {
-                let _ = crate::win32::integration::send_ipc_line(&format!("PIN|{path}"));
+            let _ = windows::Win32::Foundation::CloseHandle(mutex);
+            let request = if let Some(path) = pin_arg {
+                format!("PIN|{path}")
             } else if open_settings {
-                let _ = crate::win32::integration::send_ipc_line("SETTINGS");
+                "SETTINGS".to_owned()
             } else if !background {
-                if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, SHOW_EVENT_NAME) {
-                    let _ = SetEvent(ev);
-                }
+                "SHOW".to_owned()
+            } else {
+                return None;
+            };
+            if let Err(e) = crate::win32::integration::send_ipc_line(&request) {
+                report_ipc_error(&e, false);
             }
             return None;
         }
-        if let Ok(ev) = CreateEventW(None, false, false, SHOW_EVENT_NAME) {
-            let ev_raw = ev.0 as usize;
-            let tx_ev = tx.clone();
-            let _ = thread::Builder::new()
-                .name("SingleInstanceWatcher".to_string())
-                .spawn(move || {
-                    let h = HANDLE(ev_raw as *mut std::ffi::c_void);
-                    loop {
-                        let r = WaitForSingleObject(h, INFINITE);
-                        if r.0 == 0 {
-                            let _ = tx_ev.try_send(SystemEvent::ShowRequested);
-                        } else {
-                            break;
-                        }
-                    }
-                });
+        if let Err(e) = crate::win32::integration::start_ipc_server(tx) {
+            report_ipc_error(&e, background);
         }
-        crate::win32::integration::start_ipc_server(tx);
         Some(SingleInstanceGuard { _mutex: mutex })
     }
 }

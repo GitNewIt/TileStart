@@ -15,16 +15,20 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
 use std::thread;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, LocalFree, HLOCAL};
-use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Foundation::{CloseHandle, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE, LocalFree, HLOCAL};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
-    PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_READ_ATTRIBUTES, FILE_WRITE_DATA, PIPE_ACCESS_INBOUND, ReadFile,
+    SECURITY_IDENTIFICATION, SYNCHRONIZE,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientSessionId, PIPE_READMODE_MESSAGE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
 };
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -35,9 +39,6 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{PCWSTR, PWSTR, w};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-/// 命名管道路径（与 C# 版 `TileStart.Ipc.Pipe` 保持兼容）
-const IPC_PIPE_PATH: &str = r"\\.\pipe\TileStart.Ipc.Pipe";
 
 pub const LOGON_START_ARG: &str = "--logon";
 pub const LOGON_REMOVE_ARG: &str = "--remove-logon-task";
@@ -66,91 +67,168 @@ pub fn parse_pin_arg(args: &[String]) -> Option<String> {
     None
 }
 
-/// 通过命名管道向已在运行的实例发送单行命令（如 `PIN|<path>` 或 `SETTINGS`）
-pub fn send_ipc_line(line: &str) -> bool {
-    let pipe_w = to_wide(IPC_PIPE_PATH);
-    let payload = format!("{line}\n");
-    unsafe {
-        let _ = WaitNamedPipeW(PCWSTR(pipe_w.as_ptr()), 2000);
-        let Ok(handle) = CreateFileW(
-            PCWSTR(pipe_w.as_ptr()),
-            FILE_GENERIC_WRITE.0,
-            FILE_SHARE_NONE,
-            None,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            None,
-        ) else {
-            return false;
-        };
-        let mut written = 0u32;
-        let ok = WriteFile(handle, Some(payload.as_bytes()), Some(&mut written), None).is_ok();
-        let _ = CloseHandle(handle);
-        ok
+const MAX_MESSAGE: usize = 128 * 1024;
+
+/// 管道命名空间跨会话共享，因此名称也要区分用户和桌面会话。
+fn ipc_endpoint() -> std::io::Result<(String, String, u32)> {
+    let sid = current_user_sid().ok_or_else(|| std::io::Error::other("无法读取用户 SID"))?;
+    let mut session = 0;
+    unsafe { ProcessIdToSessionId(std::process::id(), &mut session)? };
+    Ok((format!(r"\\.\pipe\TileStart.{sid}.{session}"), sid, session))
+}
+
+/// 每次连接只发一条消息。主实例可能刚取得互斥锁、还没创建管道，短暂重试连接，
+/// 写入后不重试，避免一次点击产生两块磁贴。
+pub fn send_ipc_line(line: &str) -> std::io::Result<()> {
+    send_to_pipe(&ipc_endpoint()?.0, line)
+}
+
+fn send_to_pipe(name: &str, line: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY};
+    if line.len() > MAX_MESSAGE || parse_request(line).is_none() {
+        return Err(std::io::Error::other("无效的 TileStart 请求"));
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        // GENERIC_WRITE 包含创建管道实例的权限。客户端只申请写数据与同步，
+        // 并禁止管道服务端模拟调用者执行操作。
+        match std::fs::OpenOptions::new()
+            .access_mode((FILE_WRITE_DATA | SYNCHRONIZE).0)
+            .security_qos_flags(SECURITY_IDENTIFICATION.0)
+            .open(name)
+        {
+            Ok(mut file) => return file.write_all(line.as_bytes()),
+            Err(e)
+                if e.raw_os_error().is_some_and(|code| {
+                    code as u32 == ERROR_FILE_NOT_FOUND.0 || code as u32 == ERROR_PIPE_BUSY.0
+                }) && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
-/// 启动后台命名管道监听线程，接收外部进程转发的 `PIN|<path>` / `SETTINGS` 请求
-pub fn start_ipc_server(tx: Sender<SystemEvent>) {
-    let _ = thread::Builder::new()
+fn parse_request(line: &str) -> Option<SystemEvent> {
+    match line {
+        "SHOW" => Some(SystemEvent::ShowRequested),
+        "SETTINGS" => Some(SystemEvent::OpenSettings),
+        _ => {
+            let path = line.strip_prefix("PIN|")?;
+            if path.contains(['\r', '\n', '\0', '|']) || !Path::new(path).is_absolute() {
+                return None;
+            }
+            Some(SystemEvent::PinFromExternal(path.to_owned()))
+        }
+    }
+}
+
+/// 管理员进程的默认安全描述符会拒绝普通 Explorer。只给当前用户读取属性、写数据和同步权限，
+/// 显式设为中等完整性，继续阻止低完整性进程写入。禁止远程连接和第二个服务端。
+fn create_pipe(name: &str, sid: &str) -> std::io::Result<HANDLE> {
+    // Windows 同步打开管道时还会检查 FILE_READ_ATTRIBUTES，缺少它会返回拒绝访问。
+    let rights = (FILE_WRITE_DATA | SYNCHRONIZE | FILE_READ_ATTRIBUTES).0;
+    let sddl = to_wide(&format!("D:P(A;;0x{rights:x};;;{sid})S:(ML;;NW;;;ME)"));
+    let name = to_wide(name);
+    unsafe {
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )?;
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            ..Default::default()
+        };
+        let pipe = CreateNamedPipeW(
+            PCWSTR(name.as_ptr()),
+            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            0,
+            MAX_MESSAGE as u32,
+            0,
+            Some(&attrs),
+        );
+        let result = if pipe.is_invalid() {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(pipe)
+        };
+        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        result
+    }
+}
+
+fn receive_request(
+    pipe: HANDLE,
+    session: u32,
+    buf: &mut [u8],
+) -> std::io::Result<Option<SystemEvent>> {
+    unsafe {
+        if let Err(e) = ConnectNamedPipe(pipe, None) {
+            // 客户端可能在 CreateNamedPipe 和 ConnectNamedPipe 之间已经连上，
+            // 甚至已写完并关闭（ERROR_NO_DATA），此时仍要读出缓冲区中的消息。
+            if e.code() != ERROR_PIPE_CONNECTED.to_hresult()
+                && e.code() != ERROR_NO_DATA.to_hresult()
+            {
+                return Err(e.into());
+            }
+        }
+        // 名称只负责路由，实际会话由内核核对，防止同一账号跨桌面发请求。
+        let mut client_session = 0;
+        GetNamedPipeClientSessionId(pipe, &mut client_session)?;
+        if client_session != session {
+            return Ok(None);
+        }
+        let mut read = 0;
+        ReadFile(pipe, Some(buf), Some(&mut read), None)?;
+        Ok(std::str::from_utf8(&buf[..read as usize])
+            .ok()
+            .and_then(parse_request))
+    }
+}
+
+pub fn start_ipc_server(tx: Sender<SystemEvent>) -> std::io::Result<()> {
+    let (name, sid, session) = ipc_endpoint()?;
+    thread::Builder::new()
         .name("IpcPipeServer".to_string())
         .spawn(move || {
-            let pipe_w = to_wide(IPC_PIPE_PATH);
+            let pipe = match create_pipe(&name, &sid) {
+                Ok(pipe) => pipe,
+                Err(e) => {
+                    log_error(&format!("创建通信管道失败：{e}"));
+                    return;
+                }
+            };
+            let mut buf = vec![0; MAX_MESSAGE];
             loop {
+                let request = receive_request(pipe, session, &mut buf);
                 unsafe {
-                    let handle = CreateNamedPipeW(
-                        PCWSTR(pipe_w.as_ptr()),
-                        PIPE_ACCESS_INBOUND,
-                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                        4,
-                        4096,
-                        4096,
-                        0,
-                        None,
-                    );
-                    if handle.is_invalid() {
-                        thread::sleep(std::time::Duration::from_millis(500));
-                        continue;
-                    }
-                    // ConnectNamedPipe 返回 Ok 或 ERROR_PIPE_CONNECTED(535) 均表示已有客户端连接
-                    let connected = ConnectNamedPipe(handle, None).is_ok()
-                        || GetLastError().0 == 535;
-                    if connected {
-                        let mut buf = [0u8; 4096];
-                        let mut data = Vec::new();
-                        loop {
-                            let mut read = 0u32;
-                            if ReadFile(handle, Some(&mut buf), Some(&mut read), None).is_err()
-                                || read == 0
-                            {
-                                break;
-                            }
-                            data.extend_from_slice(&buf[..read as usize]);
-                            if data.len() > 32 * 1024 {
-                                break;
-                            }
-                        }
-                        if let Ok(text) = String::from_utf8(data) {
-                            for line in text.lines() {
-                                let line = line.trim();
-                                if let Some(path) = line.strip_prefix("PIN|") {
-                                    let p = path.trim();
-                                    if !p.is_empty() {
-                                        let _ = tx.try_send(SystemEvent::PinFromExternal(
-                                            p.to_string(),
-                                        ));
-                                    }
-                                } else if line == "SETTINGS" {
-                                    let _ = tx.try_send(SystemEvent::OpenSettings);
-                                }
-                            }
+                    let _ = DisconnectNamedPipe(pipe);
+                }
+                match request {
+                    Ok(Some(event)) => {
+                        if tx.send(event).is_err() {
+                            break;
                         }
                     }
-                    let _ = DisconnectNamedPipe(handle);
-                    let _ = CloseHandle(handle);
+                    Ok(None) => {}
+                    Err(e) => log_error(&format!("读取通信管道失败：{e}")),
                 }
             }
-        });
+            unsafe {
+                let _ = CloseHandle(pipe);
+            }
+        })?;
+    Ok(())
 }
 
 // ==================== 注册表通用读写辅助 ====================
@@ -549,4 +627,51 @@ pub fn set_context_menu_enabled(enabled: bool) -> bool {
 #[allow(dead_code)]
 fn _keep_w_import() {
     let _ = w!("");
+}
+
+#[cfg(test)]
+mod ipc_tests {
+    use super::*;
+
+    #[test]
+    fn only_accept_single_known_requests() {
+        for invalid in [
+            "PIN|",
+            "PIN|relative.exe",
+            "PIN|C:\\a\nSETTINGS",
+            "RUN|cmd.exe",
+            "SHOW\0",
+        ] {
+            assert!(parse_request(invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn local_pipe_delivers_multiple_requests() {
+        let (base, sid, session) = ipc_endpoint().unwrap();
+        let name = format!("{base}.test.{}", std::process::id());
+        let pipe = create_pipe(&name, &sid).unwrap();
+        assert!(create_pipe(&name, &sid).is_err());
+        let mut buf = vec![0; MAX_MESSAGE];
+        let mut round_trip = |line: &str| {
+            let target = name.clone();
+            let message = line.to_owned();
+            let client = thread::spawn(move || send_to_pipe(&target, &message));
+            let result = receive_request(pipe, session, &mut buf);
+            unsafe { DisconnectNamedPipe(pipe).unwrap() };
+            client.join().unwrap().unwrap();
+            result.unwrap().unwrap()
+        };
+        for path in [
+            r"D:\softtool\MenuStage\MenuStage.exe",
+            r"C:\测试 目录\快捷方式.lnk",
+            r"D:\",
+        ] {
+            assert!(matches!(round_trip(&format!("PIN|{path}")),
+                SystemEvent::PinFromExternal(p) if p == path));
+        }
+        assert!(matches!(round_trip("SETTINGS"), SystemEvent::OpenSettings));
+        assert!(matches!(round_trip("SHOW"), SystemEvent::ShowRequested));
+        unsafe { CloseHandle(pipe).unwrap() };
+    }
 }

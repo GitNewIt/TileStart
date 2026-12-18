@@ -68,6 +68,7 @@
   "image_files": "Images",
   "all_files": "All files",
   "tray_tip": "TileStart — Press Win or click to open",
+  "ipc_failed": "Could not send the request to the running TileStart instance. Exit TileStart from the system tray, restart it and try again.",
   "pin_verb": "Pin to TileStart",
   "tray_update": "Update to v{0}…",
   "about_updates": "About and updates…",
