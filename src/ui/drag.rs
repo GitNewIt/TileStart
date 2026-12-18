@@ -13,6 +13,7 @@
 //!    - 完整冻结同栏分组稳定区间，同栏双向过中线 + 8px 迟滞，跨栏过中线换位（`snap_cross_column_y`）
 //!    - 松手固化全部 `column` / `row`，取消完美还原
 
+use crate::i18n as tr;
 use crate::config::{AppConfig, Tile, TileGroup, TileMetrics, TileSize};
 use crate::layout::{
     DragTileHint, GroupDragHint, GroupsCanvasLayout, compact_empty_rows, layout_group_tiles,
@@ -505,7 +506,7 @@ pub fn finish_drag(
     match drag {
         ActiveDrag::Tile(d) => {
             if d.already_pinned {
-                return Some(format!("「{}」已经固定在开始屏幕", d.ghost_tile.title));
+                return Some(tr::already_pinned(&d.ghost_tile.title));
             }
             if !committed {
                 cfg.groups = d.rollback_groups;
@@ -595,7 +596,7 @@ pub fn finish_drag(
             });
 
             if d.is_new {
-                Some(format!("已固定「{}」", d.ghost_tile.title))
+                Some(tr::pinned_item(&d.ghost_tile.title))
             } else {
                 None
             }
@@ -1002,7 +1003,7 @@ fn hover_empty_place(
     tile.row = Some(0);
     tile.col = Some(tile_col);
 
-    let mut new_group = TileGroup::new("新分组");
+    let mut new_group = TileGroup::new(tr::new_group());
     new_group.column = Some(col);
     new_group.row = Some(row);
     new_group.tiles.push(tile);
@@ -2125,7 +2126,7 @@ mod tests {
             finish_drag(drag, &mut cfg, avail, metrics, true);
 
             let c = layout_groups_canvas(&cfg.groups, avail, metrics, None, None);
-            let ng = c.groups.iter().find(|p| cfg.groups[p.group_index].name == "新分组").expect("未新建分组");
+            let ng = c.groups.iter().find(|p| cfg.groups[p.group_index].name == tr::new_group()).expect("未新建分组");
             assert_eq!(ng.column, 1);
             let tile_top = ng.y + TileMetrics::GROUP_HEADER_HEIGHT;
             assert!(
@@ -2167,7 +2168,7 @@ mod tests {
                 std::thread::sleep(EMPTY_HOVER_DELAY + Duration::from_millis(50));
             }
             update_drag(&mut drag, &mut cfg, avail, 1400.0, metrics, pos, true, false);
-            if let Some(gi) = cfg.groups.iter().position(|g| g.name == "新分组") {
+            if let Some(gi) = cfg.groups.iter().position(|g| g.name == tr::new_group()) {
                 let c = layout_groups_canvas(&cfg.groups, avail, metrics, None, None);
                 seen.push((k, cfg.groups[gi].tiles[0].col, c.groups[gi].y));
             }

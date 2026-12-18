@@ -3,6 +3,7 @@
 //! 1:1 移植自 C# 版 `AutoStart`、`LogonTask`、`ShellContextMenu` 与 `App` IPC 逻辑，
 //! 全部仅操作当前用户（HKCU）与本地命名管道，无需管理员权限。
 
+use crate::i18n as tr;
 use crate::config::log_error;
 use crate::win32::SystemEvent;
 use crate::win32::shell::to_wide;
@@ -492,7 +493,17 @@ pub fn remove_logon_task() {
 
 // ==================== 资源管理器右键菜单（HKCU，无需管理员权限） ====================
 
-const CTX_MENU_TEXT: &str = "固定到 TileStart 开始屏幕";
+/// 仅更新已启用的菜单标题，不重新注册命令或改变程序路径。
+pub fn refresh_context_label() {
+    if is_context_menu_enabled() {
+        for sub in CTX_SUBKEYS {
+            if read_hkcu_string(sub, None).as_deref() != Some(tr::pin_verb()) {
+                write_hkcu_string(sub, None, tr::pin_verb());
+            }
+        }
+    }
+}
+
 const CTX_SUBKEYS: [&str; 3] = [
     r"Software\Classes\exefile\shell\TileStartPin",
     r"Software\Classes\lnkfile\shell\TileStartPin",
@@ -516,7 +527,7 @@ pub fn set_context_menu_enabled(enabled: bool) -> bool {
         let icon = format!("\"{exe}\",0");
         let cmd = format!("\"{exe}\" --pin \"%1\"");
         for sub in CTX_SUBKEYS {
-            if !write_hkcu_string(sub, None, CTX_MENU_TEXT) {
+            if !write_hkcu_string(sub, None, tr::pin_verb()) {
                 return false;
             }
             let _ = write_hkcu_string(sub, Some("Icon"), &icon);

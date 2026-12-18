@@ -7,6 +7,7 @@
 //!   背景图片（选择/清除/填充/不透明度）、磁贴样式、磁贴大小、图标布局、标题显隐、磁贴默认色板
 //! - 关于：版本与安装方式、开源仓库链接、完整应用内更新（检查/下载进度/取消/SHA-256 校验安装/自动检查）
 
+use crate::i18n as tr;
 use crate::config::{AppConfig, ConfigStore, TileMetrics};
 use crate::ui::search_input::{SearchInput, SearchInputEvent};
 use crate::ui::start_view::{TILE_COLOR_SWATCHES, fluent_icon};
@@ -38,16 +39,16 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// 预设背景色板（对齐 C# 版设置中心）
-const BG_COLOR_SWATCHES: &[(&str, &str)] = &[
-    ("深邃黑", "#202020"),
-    ("云母灰", "#2B2B2B"),
-    ("午夜蓝", "#162436"),
-    ("松柏绿", "#172A26"),
-    ("绛紫灰", "#291D30"),
-    ("浅云灰", "#F3F3F3"),
-    ("纯白", "#FFFFFF"),
-    ("冰蓝白", "#EAF2FA"),
-    ("暖米白", "#F7F3EC"),
+const BG_COLOR_SWATCHES: &[(fn() -> &'static str, &str)] = &[
+    (tr::black, "#202020"),
+    (tr::mica, "#2B2B2B"),
+    (tr::midnight, "#162436"),
+    (tr::pine, "#172A26"),
+    (tr::plum, "#291D30"),
+    (tr::cloud, "#F3F3F3"),
+    (tr::white, "#FFFFFF"),
+    (tr::ice, "#EAF2FA"),
+    (tr::ivory, "#F7F3EC"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,10 +62,10 @@ pub enum SettingsTab {
 impl SettingsTab {
     fn title(self) -> &'static str {
         match self {
-            SettingsTab::General => "常规",
-            SettingsTab::Position => "位置",
-            SettingsTab::Appearance => "外观",
-            SettingsTab::About => "关于",
+            SettingsTab::General => tr::general(),
+            SettingsTab::Position => tr::position(),
+            SettingsTab::Appearance => tr::appearance(),
+            SettingsTab::About => tr::about(),
         }
     }
 
@@ -126,7 +127,7 @@ pub fn open_or_focus_settings(
             cx,
         ))),
         titlebar: Some(TitlebarOptions {
-            title: Some("TileStart 设置".into()),
+            title: Some(tr::settings_title().into()),
             ..Default::default()
         }),
         focus: true,
@@ -154,6 +155,7 @@ pub struct SettingsView {
     cfg: AppConfig,
     theme: ThemePalette,
     tab: SettingsTab,
+    title_dirty: bool,
     focus_handle: FocusHandle,
     event_tx: Sender<SystemEvent>,
     updater: Updater,
@@ -222,7 +224,7 @@ impl SettingsView {
         let focus_handle = cx.focus_handle();
         let blink_active = Arc::new(AtomicBool::new(true));
         let bg_hex_input = cx.new(|cx| {
-            let mut inp = SearchInput::with_placeholder("#RRGGBB 或留空自动", theme, blink_active, cx);
+            let mut inp = SearchInput::with_placeholder(tr::hex_hint, theme, blink_active, cx);
             if let Some(ref c) = cfg.background_color {
                 inp.set_text(c.clone(), false, cx);
             }
@@ -289,6 +291,7 @@ impl SettingsView {
             cfg,
             theme,
             tab: initial_tab,
+            title_dirty: false,
             focus_handle,
             event_tx,
             updater,
@@ -682,19 +685,19 @@ impl SettingsView {
         let t = self.theme;
         let hk_ok = is_hotkey_registered();
         let hk_status = if self.recording_hotkey {
-            "请按下组合键（如 Ctrl+Alt+Z），按 Backspace 清除，Esc 取消…".to_string()
+            tr::record_keys().to_string()
         } else if self.cfg.hotkey.trim().is_empty() {
-            "未设置全局快捷键（点击右侧框可录制）".to_string()
+            tr::no_keys().to_string()
         } else if hk_ok {
-            "全局快捷键已生效（点击右侧框可重新录制）".to_string()
+            tr::keys_active().to_string()
         } else {
-            "当前快捷键注册失败，可能已被其他程序占用，请更换".to_string()
+            tr::keys_taken().to_string()
         };
 
         let hk_display = if self.recording_hotkey {
-            "等待按键…".to_string()
+            tr::waiting().to_string()
         } else if self.cfg.hotkey.trim().is_empty() {
-            "未设置".to_string()
+            tr::unset().to_string()
         } else {
             self.cfg.hotkey.clone()
         };
@@ -703,10 +706,29 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap(px(8.0))
+            .child(self.choice_row(
+                "st-language",
+                tr::language(),
+                None,
+                &[
+                    (tr::system(), "System"),
+                    ("简体中文", "zh-CN"),
+                    ("繁體中文", "zh-TW"),
+                    ("English", "en"),
+                ],
+                &self.cfg.language,
+                |this, language, cx| {
+                    this.cfg.language = language;
+                    tr::activate(&this.cfg.language);
+                    this.title_dirty = true;
+                    this.emit_config_changed(cx);
+                },
+                cx,
+            ))
             .child(self.toggle_row(
                 "st-autostart",
-                "开机自动启动",
-                Some("登录 Windows 后通过登录计划任务与启动项快速后台启动 TileStart"),
+                tr::autostart(),
+                Some(tr::autostart_help()),
                 self.autostart_on,
                 |this, cx| {
                     this.autostart_on = !this.autostart_on;
@@ -717,8 +739,8 @@ impl SettingsView {
             ))
             .child(self.toggle_row(
                 "st-ctxmenu",
-                "添加到右键菜单（固定到开始屏幕）",
-                Some("在快捷方式（.lnk）、程序（.exe）和文件夹右键菜单添加「固定到 TileStart 开始屏幕」（无需管理员）"),
+                tr::context_menu(),
+                Some(tr::context_help()),
                 self.context_menu_on,
                 |this, cx| {
                     let next = !this.context_menu_on;
@@ -731,8 +753,8 @@ impl SettingsView {
             ))
             .child(self.toggle_row(
                 "st-show-after-pin",
-                "从右键菜单固定后打开开始屏幕",
-                Some("固定完成后自动弹出开始屏幕并高亮新磁贴；关闭时在后台静默固定"),
+                tr::open_after_pin(),
+                Some(tr::open_after_help()),
                 self.cfg.show_after_pin,
                 |this, cx| {
                     this.cfg.show_after_pin = !this.cfg.show_after_pin;
@@ -742,8 +764,8 @@ impl SettingsView {
             ))
             .child(self.toggle_row(
                 "st-keep-open-after-launch",
-                "启动应用后保持开始屏幕打开",
-                Some("默认关闭。开启后点击磁贴或应用列表启动程序时不会自动隐藏开始屏幕，方便连续启动多个应用"),
+                tr::stay_open(),
+                Some(tr::stay_help()),
                 self.cfg.keep_open_after_launch,
                 |this, cx| {
                     this.cfg.keep_open_after_launch = !this.cfg.keep_open_after_launch;
@@ -753,8 +775,8 @@ impl SettingsView {
             ))
             .child(self.toggle_row(
                 "st-tray",
-                "显示托盘图标",
-                Some("隐藏后仍可在开始屏幕空白处右键打开设置或退出 TileStart"),
+                tr::show_tray(),
+                Some(tr::tray_help()),
                 self.cfg.show_tray_icon,
                 |this, cx| {
                     this.cfg.show_tray_icon = !this.cfg.show_tray_icon;
@@ -764,8 +786,8 @@ impl SettingsView {
             ))
             .child(self.toggle_row(
                 "st-winkey",
-                "单击 Win 键打开磁贴开始屏幕",
-                Some("按住 Shift 再单击 Win 键仍打开系统原始开始菜单；Win+E / Win+D 等组合键不受影响"),
+                tr::win_key(),
+                Some(tr::win_help()),
                 self.cfg.take_over_win_key,
                 |this, cx| {
                     this.cfg.take_over_win_key = !this.cfg.take_over_win_key;
@@ -775,8 +797,8 @@ impl SettingsView {
             ))
             .child(self.toggle_row(
                 "st-startbtn",
-                "点击任务栏开始按钮打开磁贴开始屏幕",
-                Some("支持每块显示器上的任务栏；按住 Shift 点击仍打开系统原始开始菜单"),
+                tr::start_button(),
+                Some(tr::button_help()),
                 self.cfg.take_over_start_button,
                 |this, cx| {
                     this.cfg.take_over_start_button = !this.cfg.take_over_start_button;
@@ -789,7 +811,7 @@ impl SettingsView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(self.row_header("打开 / 关闭的快捷键", Some(&hk_status)))
+                    .child(self.row_header(tr::shortcut(), Some(&hk_status)))
                     .child(
                         div()
                             .flex()
@@ -844,7 +866,7 @@ impl SettingsView {
                                             this.cfg.hotkey.clear();
                                             this.emit_config_changed(cx);
                                         }))
-                                        .child("清除"),
+                                        .child(tr::clear()),
                                 )
                             }),
                     ),
@@ -858,14 +880,14 @@ impl SettingsView {
             .gap(px(8.0))
             .child(self.choice_row(
                 "st-align",
-                "开始屏幕出现位置",
-                Some("总是贴着目标显示器的任务栏弹出；这里控制沿任务栏方向的对齐方式"),
+                tr::alignment(),
+                Some(tr::alignment_help()),
                 &[
-                    ("跟随任务栏", "Auto"),
-                    ("对齐开始按钮", "Button"),
-                    ("靠左", "Left"),
-                    ("居中", "Center"),
-                    ("靠右", "Right"),
+                    (tr::taskbar(), "Auto"),
+                    (tr::button(), "Button"),
+                    (tr::left(), "Left"),
+                    (tr::center(), "Center"),
+                    (tr::right(), "Right"),
                 ],
                 &self.cfg.alignment,
                 |this, val, cx| {
@@ -876,9 +898,9 @@ impl SettingsView {
             ))
             .child(self.choice_row(
                 "st-monitor",
-                "Win 键 / 快捷键在哪块显示器打开",
-                Some("点击任务栏开始按钮时，总是在该按钮所在的显示器打开"),
-                &[("鼠标所在的显示器", "Mouse"), ("主显示器", "Primary")],
+                tr::monitor(),
+                Some(tr::monitor_help()),
+                &[(tr::pointer_monitor(), "Mouse"), (tr::primary_monitor(), "Primary")],
                 &self.cfg.win_key_monitor,
                 |this, val, cx| {
                     this.cfg.win_key_monitor = val;
@@ -888,8 +910,8 @@ impl SettingsView {
             ))
             .child(self.slider_row(
                 "st-margin",
-                "与任务栏的间距",
-                Some("设置开始屏幕边缘与任务栏之间的像素间距"),
+                tr::gap(),
+                Some(tr::gap_help()),
                 self.cfg.margin,
                 0.0,
                 48.0,
@@ -926,7 +948,7 @@ impl SettingsView {
                     this.bg_hex_input.update(cx, |inp, cx| inp.set_text("", false, cx));
                     this.emit_config_changed(cx);
                 }))
-                .child("自动"),
+                .child(tr::auto()),
         );
         for (idx, (name, hex)) in BG_COLOR_SWATCHES.iter().enumerate() {
             let selected = self
@@ -952,7 +974,7 @@ impl SettingsView {
                             .update(cx, |inp, cx| inp.set_text(hex_owned.clone(), false, cx));
                         this.emit_config_changed(cx);
                     }))
-                    .child(div().size_full().id(SharedString::from(*name))),
+                    .child(div().size_full().id(SharedString::from(name()))),
             );
         }
 
@@ -975,7 +997,7 @@ impl SettingsView {
                     this.cfg.tile_color = None;
                     this.emit_config_changed(cx);
                 }))
-                .child("默认"),
+                .child(tr::default_color()),
         );
         for (idx, (_, hex)) in TILE_COLOR_SWATCHES.iter().enumerate() {
             let selected = self
@@ -1035,7 +1057,7 @@ impl SettingsView {
             .background_image
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("未设置")
+            .unwrap_or(tr::unset())
             .to_string();
 
         let bg_preview_color = self
@@ -1051,9 +1073,9 @@ impl SettingsView {
             .gap(px(8.0))
             .child(self.choice_row(
                 "st-style",
-                "窗口风格",
-                Some("Windows 11：窗口、磁贴、列表项均为圆角；Windows 10：全部直角"),
-                &[("Windows 11（圆角）", "Win11"), ("Windows 10（直角）", "Win10")],
+                tr::style(),
+                Some(tr::style_help()),
+                &[(tr::rounded(), "Win11"), (tr::square(), "Win10")],
                 &self.cfg.style,
                 |this, val, cx| {
                     this.cfg.style = val;
@@ -1063,9 +1085,9 @@ impl SettingsView {
             ))
             .child(self.choice_row(
                 "st-theme",
-                "颜色模式",
-                Some("跟随系统时，切换 Windows 浅色 / 深色模式会立即生效"),
-                &[("跟随系统", "System"), ("浅色", "Light"), ("深色", "Dark")],
+                tr::mode(),
+                Some(tr::mode_help()),
+                &[(tr::system(), "System"), (tr::light(), "Light"), (tr::dark(), "Dark")],
                 &self.cfg.theme,
                 |this, val, cx| {
                     this.cfg.theme = val;
@@ -1083,8 +1105,8 @@ impl SettingsView {
                             .items_center()
                             .justify_between()
                             .child(self.row_header(
-                                "背景色",
-                                Some("选「自动」跟随颜色模式，或点色板 / 输入 #RRGGBB"),
+                                tr::background(),
+                                Some(tr::background_help()),
                             ))
                             .child(
                                 div()
@@ -1119,8 +1141,8 @@ impl SettingsView {
             ))
             .child(self.slider_row(
                 "st-bg-op",
-                "背景不透明度",
-                Some("越低越透明"),
+                tr::opacity(),
+                Some(tr::opacity_help()),
                 (self.cfg.background_opacity * 100.0).round(),
                 5.0,
                 100.0,
@@ -1134,8 +1156,8 @@ impl SettingsView {
             ))
             .child(self.toggle_row(
                 "st-blur",
-                "亚克力模糊",
-                Some("模糊窗口后面的桌面与其他应用内容（Win10 风格毛玻璃）"),
+                tr::acrylic(),
+                Some(tr::acrylic_help()),
                 self.cfg.blur_background,
                 |this, cx| {
                     this.cfg.blur_background = !this.cfg.blur_background;
@@ -1149,8 +1171,8 @@ impl SettingsView {
                     .flex_col()
                     .gap(px(8.0))
                     .child(self.row_header(
-                        "左侧栏按钮",
-                        Some("选择在左侧栏底部显示哪些按钮；电源按钮始终显示"),
+                        tr::sidebar(),
+                        Some(tr::sidebar_help()),
                     ))
                     .child(
                         div()
@@ -1159,7 +1181,7 @@ impl SettingsView {
                             .gap(px(8.0))
                             .child(make_rail_chip(
                                 "st-rail-user",
-                                "用户文件夹",
+                                tr::user_folder(),
                                 self.cfg.rail_user,
                                 false,
                                 Box::new(|this, cx| {
@@ -1170,7 +1192,7 @@ impl SettingsView {
                             ))
                             .child(make_rail_chip(
                                 "st-rail-docs",
-                                "文档",
+                                tr::documents(),
                                 self.cfg.rail_docs,
                                 false,
                                 Box::new(|this, cx| {
@@ -1181,7 +1203,7 @@ impl SettingsView {
                             ))
                             .child(make_rail_chip(
                                 "st-rail-pics",
-                                "图片",
+                                tr::pictures(),
                                 self.cfg.rail_pics,
                                 false,
                                 Box::new(|this, cx| {
@@ -1192,7 +1214,7 @@ impl SettingsView {
                             ))
                             .child(make_rail_chip(
                                 "st-rail-settings",
-                                "Windows 设置",
+                                tr::windows_settings(),
                                 self.cfg.rail_settings,
                                 false,
                                 Box::new(|this, cx| {
@@ -1203,7 +1225,7 @@ impl SettingsView {
                             ))
                             .child(make_rail_chip(
                                 "st-rail-power",
-                                "电源（始终显示）",
+                                tr::always_power(),
                                 true,
                                 true,
                                 Box::new(|_, _| {}),
@@ -1222,7 +1244,7 @@ impl SettingsView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(self.row_header("背景图片", Some(&bg_img_desc)))
+                            .child(self.row_header(tr::background_image(), Some(&bg_img_desc)))
                             .child(
                                 div()
                                     .flex()
@@ -1240,14 +1262,14 @@ impl SettingsView {
                                             .on_click(cx.listener(|this, _, _, _| {
                                                 let tx = this.local_tx.clone();
                                                 pick_image_async(
-                                                    "选择开始屏幕背景图片",
+                                                    tr::choose_background(),
                                                     Some(pictures_dir()),
                                                     move |p| {
                                                         let _ = tx.try_send(p);
                                                     },
                                                 );
                                             }))
-                                            .child("选择图片…"),
+                                            .child(tr::pick_image()),
                                     )
                                     .when(self.cfg.background_image.is_some(), |el| {
                                         el.child(
@@ -1264,7 +1286,7 @@ impl SettingsView {
                                                     this.cfg.background_image = None;
                                                     this.emit_config_changed(cx);
                                                 }))
-                                                .child("清除"),
+                                                .child(tr::clear()),
                                         )
                                     }),
                             ),
@@ -1274,18 +1296,18 @@ impl SettingsView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(div().text_size(px(12.5)).text_color(t.fg_muted).child("图片填充方式"))
+                            .child(div().text_size(px(12.5)).text_color(t.fg_muted).child(tr::fit_mode()))
                             .child(
                                 div()
                                     .flex()
                                     .gap(px(5.0))
                                     .children(
                                         [
-                                            ("填充", "Fill"),
-                                            ("适应", "Fit"),
-                                            ("拉伸", "Stretch"),
-                                            ("平铺", "Tile"),
-                                            ("居中", "Center"),
+                                            (tr::fill(), "Fill"),
+                                            (tr::fit(), "Fit"),
+                                            (tr::stretch(), "Stretch"),
+                                            (tr::tile_image(), "Tile"),
+                                            (tr::center(), "Center"),
                                         ]
                                         .into_iter()
                                         .enumerate()
@@ -1317,7 +1339,7 @@ impl SettingsView {
             ))
             .child(self.slider_row(
                 "st-bg-img-op",
-                "背景图片不透明度",
+                tr::image_opacity(),
                 None,
                 (self.cfg.background_image_opacity * 100.0).round(),
                 0.0,
@@ -1332,12 +1354,12 @@ impl SettingsView {
             ))
             .child(self.choice_row(
                 "st-tile-style",
-                "磁贴样式",
-                Some("透明：只显示图标，悬停出现背景；半透明：玻璃卡片；纯色：经典 Win10 磁贴"),
+                tr::tile_style(),
+                Some(tr::tile_style_help()),
                 &[
-                    ("透明（Win11）", "Transparent"),
-                    ("半透明玻璃", "Translucent"),
-                    ("纯色（Win10）", "Solid"),
+                    (tr::transparent(), "Transparent"),
+                    (tr::glass(), "Translucent"),
+                    (tr::solid(), "Solid"),
                 ],
                 &self.cfg.tile_style,
                 |this, val, cx| {
@@ -1348,8 +1370,8 @@ impl SettingsView {
             ))
             .child(self.slider_row(
                 "st-tile-cell",
-                "磁贴大小",
-                Some("小磁贴的边长（30~60 px 偶数，默认 48）；图标与其他尺寸磁贴按比例联动"),
+                tr::tile_size(),
+                Some(tr::size_help()),
                 self.cfg.tile_cell,
                 TileMetrics::MIN_CELL as f64,
                 TileMetrics::MAX_CELL as f64,
@@ -1363,9 +1385,9 @@ impl SettingsView {
             ))
             .child(self.choice_row(
                 "st-tile-layout",
-                "图标与标题布局",
-                Some("铺满：图标放大撑满磁贴，悬停时在底部显示标题；堆叠：经典图标在上、标题在下"),
-                &[("图标在上，标题在下", "Stacked"), ("图标铺满，悬停显示标题", "Fill")],
+                tr::layout(),
+                Some(tr::layout_help()),
+                &[(tr::stacked(), "Stacked"), (tr::fill_title(), "Fill")],
                 &self.cfg.tile_content_layout,
                 |this, val, cx| {
                     this.cfg.tile_content_layout = val;
@@ -1375,8 +1397,8 @@ impl SettingsView {
             ))
             .child(self.toggle_row(
                 "st-tile-titles",
-                "显示磁贴标题",
-                Some("关闭后隐藏所有磁贴的标题；开启时仍可在磁贴右键菜单中单独隐藏"),
+                tr::show_titles(),
+                Some(tr::titles_help()),
                 self.cfg.show_tile_titles,
                 |this, cx| {
                     this.cfg.show_tile_titles = !this.cfg.show_tile_titles;
@@ -1389,8 +1411,8 @@ impl SettingsView {
                     .flex()
                     .flex_col()
                     .child(self.row_header(
-                        "磁贴默认颜色",
-                        Some("作用于未单独设置颜色的磁贴；选「默认」时纯色用系统主题色、半透明为中性玻璃"),
+                        tr::default_tile(),
+                        Some(tr::default_help()),
                     ))
                     .child(tile_swatches),
             ))
@@ -1403,66 +1425,66 @@ impl SettingsView {
 
         let (upd_title, upd_desc, btn_label): (String, String, &'static str) = match snap.state {
             UpdateState::Idle => (
-                "检查更新".to_string(),
+                tr::check_updates().to_string(),
                 if installed {
-                    "点击检查 GitHub Releases 是否有新版本，支持应用内校验并静默更新".to_string()
+                    tr::installed_help().to_string()
                 } else {
-                    "当前为便携版（未检测到安装程序），可检查新版本后前往 GitHub 下载".to_string()
+                    tr::portable_help().to_string()
                 },
-                "检查更新",
+                tr::check_updates(),
             ),
             UpdateState::Checking => (
-                "正在检查更新…".to_string(),
-                "正在连接 GitHub Releases 获取最新版本信息".to_string(),
-                "检查中…",
+                tr::checking_updates().to_string(),
+                tr::connecting().to_string(),
+                tr::checking(),
             ),
             UpdateState::UpToDate => (
-                "已是最新版本".to_string(),
-                format!("当前版本 v{} 已是最新", current_version_str()),
-                "重新检查",
+                tr::latest().to_string(),
+                tr::latest_help(&current_version_str()),
+                tr::check_again(),
             ),
             UpdateState::Available => {
                 let ver = snap
                     .latest
                     .as_ref()
                     .map(|i| i.version_str.as_str())
-                    .unwrap_or("新版本");
+                    .unwrap_or(tr::new_version());
                 let err_hint = snap
                     .error
                     .as_deref()
-                    .map(|e| format!("（{e}）"))
+                    .map(|e| format!(" ({e})"))
                     .unwrap_or_default();
                 let desc = if snap.can_install() {
-                    format!("发现新版本 v{ver}，可一键下载并校验 SHA-256 后自动覆写安装{err_hint}")
+                    tr::update_ready(&ver, &err_hint)
                 } else {
-                    format!("发现新版本 v{ver}，请前往 GitHub Releases 页面下载{err_hint}")
+                    tr::manual_update(&ver, &err_hint)
                 };
                 (
-                    format!("有可用更新：v{ver}"),
+                    tr::available(&ver),
                     desc,
                     if snap.can_install() {
-                        "立即更新"
+                        tr::update_now()
                     } else {
-                        "前往下载"
+                        tr::download()
                     },
                 )
             }
             UpdateState::Downloading => (
-                format!("正在下载更新… {:.0}%", snap.progress),
-                "关闭设置窗口不会中断后台下载，完成后将自动校验 SHA-256".to_string(),
-                "取消下载",
+                tr::progress(&snap.progress),
+                tr::progress_help().to_string(),
+                tr::cancel_download(),
             ),
             UpdateState::Installing => (
-                "正在启动安装程序…".to_string(),
-                "校验通过，安装程序将自动静默更新并重启 TileStart".to_string(),
-                "安装中…",
+                tr::launch_installer().to_string(),
+                tr::install_help().to_string(),
+                tr::installing(),
             ),
             UpdateState::Failed => (
-                "检查更新失败".to_string(),
+                tr::check_failed().to_string(),
                 snap.error
                     .clone()
-                    .unwrap_or_else(|| "网络请求失败，请稍后重试".to_string()),
-                "重试",
+                    .unwrap_or_else(|| tr::network_error().to_string()),
+                tr::retry(),
             ),
         };
 
@@ -1508,16 +1530,15 @@ impl SettingsView {
                                             .child("TileStart (Rust + GPUI)"),
                                     )
                                     .child(div().text_size(px(12.0)).text_color(t.fg_muted).child(
-                                        format!(
-                                            "版本 v{} · {}",
+                                        tr::version(
                                             current_version_str(),
-                                            if installed { "安装版" } else { "便携版" }
+                                            if installed { tr::installed() } else { tr::portable() }
                                         ),
                                     )),
                             ),
                     )
                     .child(div().text_size(px(12.5)).text_color(t.fg_muted).child(
-                        "在 Windows 11 上还原 Windows 10 风格的磁贴开始屏幕。单击 Win 键或任务栏开始按钮即可打开，支持四种磁贴尺寸、分组与拖放排列、时钟 / 日历 / 系统监视 / 照片动态磁贴、拼音首字母搜索和多显示器异构 DPI，完全兼容 C# 版配置文件。",
+                        tr::description(),
                     ))
                     .child(
                         div()
@@ -1533,13 +1554,13 @@ impl SettingsView {
                                     .on_click(|_, _, _| {
                                         launch(REPO_URL, None, false);
                                     })
-                                    .child(format!("开源地址：{REPO_URL}")),
+                                    .child(tr::repository(&REPO_URL)),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(t.fg_muted)
-                                    .child("· MIT 许可证"),
+                                    .child(tr::license()),
                             ),
                     ),
             ))
@@ -1572,7 +1593,7 @@ impl SettingsView {
                                             .on_click(move |_, _, _| {
                                                 launch(&notes_url, None, false);
                                             })
-                                            .child("更新内容"),
+                                            .child(tr::release_notes()),
                                     )
                                     .child(
                                         div()
@@ -1640,8 +1661,8 @@ impl SettingsView {
             .when(installed, |el| {
                 el.child(self.toggle_row(
                     "st-auto-update",
-                    "自动检查更新",
-                    Some("默认关闭。开启后每天在后台检查一次，有新版本时通过托盘气泡提醒，不会自动安装"),
+                    tr::auto_updates(),
+                    Some(tr::auto_help()),
                     self.cfg.auto_check_update,
                     |this, cx| {
                         this.cfg.auto_check_update = !this.cfg.auto_check_update;
@@ -1656,7 +1677,7 @@ impl SettingsView {
                     .pt(px(4.0))
                     .text_size(px(11.5))
                     .text_color(t.fg_muted)
-                    .child("配置文件：%APPDATA%\\TileStart\\config.json  ·  支持 --settings / --pin <路径> / --background"),
+                    .child(tr::config_help()),
             )
     }
 }
@@ -1668,7 +1689,10 @@ impl Focusable for SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.title_dirty) {
+            window.set_window_title(tr::settings_title());
+        }
         let t = self.theme;
         let (page_bg, card_bg, card_border) = self.card_colors();
 
@@ -1691,7 +1715,7 @@ impl Render for SettingsView {
                     .pb(px(12.0))
                     .text_size(px(18.0))
                     .text_color(t.fg)
-                    .child("设置"),
+                    .child(tr::settings()),
             );
 
         for tab in [
@@ -1803,9 +1827,9 @@ impl Render for SettingsView {
                                 cx.notify();
                             }))
                             .child(if self.preview_on {
-                                "预览开始屏幕：开启"
+                                tr::preview_on()
                             } else {
-                                "预览开始屏幕"
+                                tr::preview()
                             }),
                     )
                     .child(
@@ -1821,7 +1845,7 @@ impl Render for SettingsView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.reset_appearance(cx);
                             }))
-                            .child("恢复默认外观"),
+                            .child(tr::reset_style()),
                     )
                     .child(
                         div()
@@ -1840,7 +1864,7 @@ impl Render for SettingsView {
                                     launch(s, None, false);
                                 }
                             })
-                            .child("打开配置文件夹"),
+                            .child(tr::config_folder()),
                     ),
             )
             .child(
@@ -1862,7 +1886,7 @@ impl Render for SettingsView {
                         }
                         window.remove_window();
                     }))
-                    .child("关闭"),
+                    .child(tr::close()),
             );
 
         div()

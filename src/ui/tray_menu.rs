@@ -5,6 +5,7 @@
 //! - 统一使用 Fluent Icons 矢量图标，发现新版本时在「关于与更新…」项高亮提示版本号
 //! - 支持多屏异构 DPI 精准定位防裁切，失焦 / 点击外部 / 按 Esc 自动关闭
 
+use crate::i18n as tr;
 use crate::config::AppConfig;
 use crate::ui::start_view::fluent_icon;
 use crate::ui::theme::ThemePalette;
@@ -333,8 +334,8 @@ impl Render for TrayMenuView {
         let t = self.theme;
         let radius = if t.win11_round { 8.0 } else { 0.0 };
         let (about_glyph, about_label, has_update) = match &self.latest_version {
-            Some(ver) => ("\u{E896}", format!("更新到 v{ver}…"), true),
-            None => ("\u{E946}", "关于与更新…".to_string(), false),
+            Some(ver) => ("\u{E896}", tr::tray_update(&ver), true),
+            None => ("\u{E946}", tr::about_updates().to_string(), false),
         };
 
         div()
@@ -358,7 +359,7 @@ impl Render for TrayMenuView {
             .child(self.render_item(
                 "tray-open",
                 "\u{ECA5}",
-                "打开开始屏幕",
+                tr::open_start(),
                 false,
                 SystemEvent::TrayOpen,
                 cx,
@@ -367,7 +368,7 @@ impl Render for TrayMenuView {
             .child(self.render_item(
                 "tray-settings",
                 "\u{E713}",
-                "设置…",
+                tr::open_settings(),
                 false,
                 SystemEvent::OpenSettings,
                 cx,
@@ -375,7 +376,7 @@ impl Render for TrayMenuView {
             .child(self.render_item(
                 "tray-refresh",
                 "\u{E72C}",
-                "刷新应用列表",
+                tr::refresh_apps(),
                 false,
                 SystemEvent::TrayRefresh,
                 cx,
@@ -383,7 +384,7 @@ impl Render for TrayMenuView {
             .child(self.render_item(
                 "tray-cfg-dir",
                 "\u{E838}",
-                "打开配置文件夹",
+                tr::config_folder(),
                 false,
                 SystemEvent::TrayOpenConfigDir,
                 cx,
@@ -400,7 +401,7 @@ impl Render for TrayMenuView {
             .child(self.render_item(
                 "tray-exit",
                 "\u{E7E8}",
-                "退出",
+                tr::exit(),
                 false,
                 SystemEvent::TrayExit,
                 cx,

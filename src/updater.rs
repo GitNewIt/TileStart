@@ -6,6 +6,7 @@
 //! - 检测程序目录是否存在 `unins*.exe` 判断安装版或便携版，检测 HKLM 卸载表判断 AllUsers 安装。
 //! - 状态由线程安全的 `Arc<Mutex<UpdaterSnapshot>>` 管理，关闭设置窗口不影响后台下载进度。
 
+use crate::i18n as tr;
 use crate::config::log_error;
 use crate::win32::shell::{launch, to_wide};
 use parking_lot::Mutex;
@@ -324,7 +325,7 @@ impl Updater {
                     launch(p_str, Some(&args), is_all_users_install());
                 } else {
                     let mut st = inner.lock();
-                    st.error = Some("无法解析安装包路径".to_string());
+                    st.error = Some(tr::installer_path().to_string());
                     st.state = UpdateState::Available;
                 }
             });
@@ -358,7 +359,7 @@ fn crack_url(url: &str) -> Result<ParsedUrl, String> {
     };
     unsafe {
         WinHttpCrackUrl(&url_w[..url_w.len() - 1], 0, &mut comps)
-            .map_err(|e| format!("解析 URL 失败: {e}"))?;
+            .map_err(|e| tr::invalid_url(&e))?;
     }
     let host = String::from_utf16_lossy(&host_buf[..comps.dwHostNameLength as usize]);
     let path = String::from_utf16_lossy(&path_buf[..comps.dwUrlPathLength as usize]);
@@ -374,18 +375,18 @@ fn crack_url(url: &str) -> Result<ParsedUrl, String> {
 
 fn fetch_latest_release() -> Result<UpdateInfo, String> {
     let body = winhttp_get_bytes(LATEST_API, Some("Accept: application/vnd.github+json\r\n"))?;
-    let json_text = String::from_utf8(body).map_err(|_| "GitHub 返回了非 UTF-8 响应".to_string())?;
+    let json_text = String::from_utf8(body).map_err(|_| tr::invalid_encoding().to_string())?;
     parse_release_json(&json_text)
 }
 
 fn parse_release_json(json: &str) -> Result<UpdateInfo, String> {
     let v: serde_json::Value =
-        serde_json::from_str(json).map_err(|e| format!("解析发布信息失败: {e}"))?;
+        serde_json::from_str(json).map_err(|e| tr::release_parse(&e))?;
     let tag = v
         .get("tag_name")
         .and_then(|t| t.as_str())
-        .ok_or_else(|| "发布信息缺少 tag_name".to_string())?;
-    let version = parse_version(tag).ok_or_else(|| format!("无法识别的版本号：{tag}"))?;
+        .ok_or_else(|| tr::missing_tag().to_string())?;
+    let version = parse_version(tag).ok_or_else(|| tr::invalid_version(&tag))?;
     let version_str = format!("{}.{}.{}", version.0, version.1, version.2);
 
     let mut setup_url = None;
@@ -445,7 +446,7 @@ fn winhttp_get_bytes(url: &str, extra_headers: Option<&str>) -> Result<Vec<u8>, 
             0,
         );
         if session.is_null() {
-            return Err("无法初始化 WinHTTP 会话".to_string());
+            return Err(tr::http_init().to_string());
         }
         let _ = WinHttpSetTimeouts(session, 15_000, 15_000, 30_000, 30_000);
         let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
@@ -458,7 +459,7 @@ fn winhttp_get_bytes(url: &str, extra_headers: Option<&str>) -> Result<Vec<u8>, 
         let conn = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), parsed.port, 0);
         if conn.is_null() {
             let _ = WinHttpCloseHandle(session);
-            return Err("无法连接服务器".to_string());
+            return Err(tr::connect_failed().to_string());
         }
 
         let flags = if parsed.secure {
@@ -478,7 +479,7 @@ fn winhttp_get_bytes(url: &str, extra_headers: Option<&str>) -> Result<Vec<u8>, 
         if req.is_null() {
             let _ = WinHttpCloseHandle(conn);
             let _ = WinHttpCloseHandle(session);
-            return Err("无法创建 HTTP 请求".to_string());
+            return Err(tr::request_init().to_string());
         }
 
         let headers_slice = headers_w
@@ -490,7 +491,7 @@ fn winhttp_get_bytes(url: &str, extra_headers: Option<&str>) -> Result<Vec<u8>, 
             let _ = WinHttpCloseHandle(req);
             let _ = WinHttpCloseHandle(conn);
             let _ = WinHttpCloseHandle(session);
-            return Err(format!("网络请求失败：{e}"));
+            return Err(tr::request_failed(&e));
         }
 
         let mut status: u32 = 0;
@@ -507,7 +508,7 @@ fn winhttp_get_bytes(url: &str, extra_headers: Option<&str>) -> Result<Vec<u8>, 
             let _ = WinHttpCloseHandle(req);
             let _ = WinHttpCloseHandle(conn);
             let _ = WinHttpCloseHandle(session);
-            return Err(format!("服务器返回错误（HTTP {status}）"));
+            return Err(tr::http_error(&status));
         }
 
         let mut out = Vec::new();
@@ -550,14 +551,14 @@ where
     let setup_url = info
         .setup_url
         .as_deref()
-        .ok_or_else(|| "缺少安装包地址".to_string())?;
+        .ok_or_else(|| tr::missing_url().to_string())?;
     let expected_sha = info
         .sha256
         .as_deref()
-        .ok_or_else(|| "缺少 SHA-256 校验值".to_string())?;
+        .ok_or_else(|| tr::missing_hash().to_string())?;
 
     let dir = download_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("无法创建下载目录: {e}"))?;
+    fs::create_dir_all(&dir).map_err(|e| tr::download_dir(&e))?;
     let final_path = dir.join(format!("TileStart-{}-setup.exe", info.version_str));
 
     // 若之前已下载完成且校验通过则直接复用（例如用户上次取消了 UAC）
@@ -581,7 +582,7 @@ where
             0,
         );
         if session.is_null() {
-            return Err("无法初始化 WinHTTP 下载会话".to_string());
+            return Err(tr::download_init().to_string());
         }
         let _ = WinHttpSetTimeouts(session, 15_000, 15_000, 30_000, 30_000);
         let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
@@ -594,7 +595,7 @@ where
         let conn = WinHttpConnect(session, PCWSTR(host_w.as_ptr()), parsed.port, 0);
         if conn.is_null() {
             let _ = WinHttpCloseHandle(session);
-            return Err("无法连接下载服务器".to_string());
+            return Err(tr::download_server().to_string());
         }
 
         let flags = if parsed.secure {
@@ -614,7 +615,7 @@ where
         if req.is_null() {
             let _ = WinHttpCloseHandle(conn);
             let _ = WinHttpCloseHandle(session);
-            return Err("无法创建下载请求".to_string());
+            return Err(tr::download_request().to_string());
         }
 
         let send_res = WinHttpSendRequest(req, None, None, 0, 0, 0)
@@ -623,7 +624,7 @@ where
             let _ = WinHttpCloseHandle(req);
             let _ = WinHttpCloseHandle(conn);
             let _ = WinHttpCloseHandle(session);
-            return Err(format!("下载连接失败：{e}"));
+            return Err(tr::download_connection(&e));
         }
 
         let mut status: u32 = 0;
@@ -640,7 +641,7 @@ where
             let _ = WinHttpCloseHandle(req);
             let _ = WinHttpCloseHandle(conn);
             let _ = WinHttpCloseHandle(session);
-            return Err(format!("下载失败（HTTP {status}）"));
+            return Err(tr::download_failed(&status));
         }
 
         let mut content_len: u32 = 0;
@@ -663,7 +664,7 @@ where
             let _ = WinHttpCloseHandle(req);
             let _ = WinHttpCloseHandle(conn);
             let _ = WinHttpCloseHandle(session);
-            format!("无法创建临时文件：{e}")
+            tr::temp_file(&e)
         })?;
 
         let mut done: u64 = 0;
@@ -675,7 +676,7 @@ where
                 let _ = WinHttpCloseHandle(req);
                 let _ = WinHttpCloseHandle(conn);
                 let _ = WinHttpCloseHandle(session);
-                return Err("已取消下载".to_string());
+                return Err(tr::download_cancelled().to_string());
             }
             let mut read = 0u32;
             if WinHttpReadData(
@@ -691,7 +692,7 @@ where
                 let _ = WinHttpCloseHandle(req);
                 let _ = WinHttpCloseHandle(conn);
                 let _ = WinHttpCloseHandle(session);
-                return Err("下载中断".to_string());
+                return Err(tr::download_interrupted().to_string());
             }
             if read == 0 {
                 break;
@@ -702,7 +703,7 @@ where
                 let _ = WinHttpCloseHandle(req);
                 let _ = WinHttpCloseHandle(conn);
                 let _ = WinHttpCloseHandle(session);
-                return Err(format!("写入安装包失败：{e}"));
+                return Err(tr::write_failed(&e));
             }
             done += read as u64;
             if info.size > 0 && done > info.size {
@@ -711,7 +712,7 @@ where
                 let _ = WinHttpCloseHandle(req);
                 let _ = WinHttpCloseHandle(conn);
                 let _ = WinHttpCloseHandle(session);
-                return Err("安装包大小与发布信息不一致".to_string());
+                return Err(tr::size_mismatch().to_string());
             }
             if total > 0 {
                 on_progress(((done as f64 / total as f64) * 100.0).min(100.0) as f32);
@@ -727,28 +728,28 @@ where
 
     if !file_sha256_matches(&part_path, expected_sha)? {
         let _ = fs::remove_file(&part_path);
-        return Err("安装包 SHA-256 校验失败，已自动删除".to_string());
+        return Err(tr::hash_mismatch().to_string());
     }
 
     let _ = fs::remove_file(&final_path);
-    fs::rename(&part_path, &final_path).map_err(|e| format!("保存安装包失败：{e}"))?;
+    fs::rename(&part_path, &final_path).map_err(|e| tr::save_failed(&e))?;
     on_progress(100.0);
     Ok(final_path)
 }
 
 /// 使用 Windows 原生 `BCrypt` 计算文件 SHA-256 并与期望十六进制字符串比对
 fn file_sha256_matches(path: &Path, expected_hex: &str) -> Result<bool, String> {
-    let mut f = File::open(path).map_err(|e| format!("无法打开安装包进行校验: {e}"))?;
+    let mut f = File::open(path).map_err(|e| tr::verify_open(&e))?;
     unsafe {
         let mut alg = BCRYPT_ALG_HANDLE::default();
         BCryptOpenAlgorithmProvider(&mut alg, BCRYPT_SHA256_ALGORITHM, PCWSTR::null(), Default::default())
             .ok()
-            .map_err(|e| format!("初始化 SHA-256 失败: {e}"))?;
+            .map_err(|e| tr::hash_init(&e))?;
         let mut hash = BCRYPT_HASH_HANDLE::default();
         let create_res = BCryptCreateHash(alg, &mut hash, None, None, 0).ok();
         if let Err(e) = create_res {
             let _ = BCryptCloseAlgorithmProvider(alg, 0);
-            return Err(format!("创建 SHA-256 句柄失败: {e}"));
+            return Err(tr::hash_handle(&e));
         }
 
         let mut buf = vec![0u8; 128 * 1024];
@@ -759,13 +760,13 @@ fn file_sha256_matches(path: &Path, expected_hex: &str) -> Result<bool, String> 
                 Err(e) => {
                     let _ = BCryptDestroyHash(hash);
                     let _ = BCryptCloseAlgorithmProvider(alg, 0);
-                    return Err(format!("读取安装包失败: {e}"));
+                    return Err(tr::read_failed(&e));
                 }
             };
             if let Err(e) = BCryptHashData(hash, &buf[..n], 0).ok() {
                 let _ = BCryptDestroyHash(hash);
                 let _ = BCryptCloseAlgorithmProvider(alg, 0);
-                return Err(format!("计算 SHA-256 失败: {e}"));
+                return Err(tr::hash_failed(&e));
             }
         }
 
@@ -773,7 +774,7 @@ fn file_sha256_matches(path: &Path, expected_hex: &str) -> Result<bool, String> 
         let fin = BCryptFinishHash(hash, &mut digest, 0).ok();
         let _ = BCryptDestroyHash(hash);
         let _ = BCryptCloseAlgorithmProvider(alg, 0);
-        fin.map_err(|e| format!("完成 SHA-256 失败: {e}"))?;
+        fin.map_err(|e| tr::hash_finish(&e))?;
 
         let mut actual_hex = String::with_capacity(64);
         for b in digest {

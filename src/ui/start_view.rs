@@ -6,6 +6,7 @@
 //! - 右侧自适应磁贴画布（多栏分组、4 种尺寸、时钟/日历/系统监视/照片动态磁贴、
 //!   磁贴与分组拖拽换位、外部文件拖入固定、右键菜单、居中内联弹窗、撤销提示条、边缘拖拽缩放）
 
+use crate::i18n as tr;
 use crate::catalog::{AppNode, AppNodeKind, CatalogResult, matches_query, scan_catalog};
 use crate::config::{AppConfig, ConfigStore, Tile, TileGroup, TileKind, TileMetrics, TileSize};
 use crate::icon::IconCache;
@@ -13,7 +14,7 @@ use crate::layout::{
     append_tiles_after_last_row, compact_empty_rows, layout_group_tiles, layout_groups_canvas, lift_groups_after_change,
     lift_groups_below_shrunk, normalize_group_widths,
 };
-use crate::live::{LiveTileManager, weekday_zh};
+use crate::live::{LiveTileManager, weekday_label};
 use crate::shortcut::{persist_target, resolve_target};
 use crate::ui::drag::{
     ActiveDrag, PendingDrag, finish_drag, start_drag, tick_drag_timers, update_drag,
@@ -54,19 +55,19 @@ const MIN_WIN_WIDTH: f64 = 420.0;
 const MIN_WIN_HEIGHT: f64 = 380.0;
 
 /// 经典 Win10/11 磁贴色板（与 C# 版一致）
-pub const TILE_COLOR_SWATCHES: &[(&str, &str)] = &[
-    ("天蓝", "#0078D7"),
-    ("青绿", "#008272"),
-    ("翠绿", "#107C10"),
-    ("琥珀", "#D83B01"),
-    ("绯红", "#E81123"),
-    ("玫红", "#C30052"),
-    ("紫罗兰", "#881798"),
-    ("靛蓝", "#5C2D91"),
-    ("深蓝", "#004E8C"),
-    ("松绿", "#0063B1"),
-    ("石板灰", "#4C4A48"),
-    ("炭黑", "#2B2B2B"),
+pub const TILE_COLOR_SWATCHES: &[(fn() -> &'static str, &str)] = &[
+    (tr::sky, "#0078D7"),
+    (tr::teal, "#008272"),
+    (tr::green, "#107C10"),
+    (tr::amber, "#D83B01"),
+    (tr::red, "#E81123"),
+    (tr::rose, "#C30052"),
+    (tr::violet, "#881798"),
+    (tr::indigo, "#5C2D91"),
+    (tr::blue, "#004E8C"),
+    (tr::ocean, "#0063B1"),
+    (tr::slate, "#4C4A48"),
+    (tr::charcoal, "#2B2B2B"),
 ];
 
 /// 使用 Windows 11 原生 `Segoe Fluent Icons`（回退 `Segoe MDL2 Assets`）渲染线性图标
@@ -202,7 +203,7 @@ enum TileFate {
 /// 分组显示名称（未命名时给出占位文字）
 fn group_display_name(g: &TileGroup) -> String {
     let n = g.name.trim();
-    if n.is_empty() { "未命名分组".to_string() } else { n.to_string() }
+    if n.is_empty() { tr::unnamed().to_string() } else { n.to_string() }
 }
 
 /// 居中内联模态对话框（全程 `.occlude()` 渲染，不创建阻塞式 OS 弹窗）
@@ -576,7 +577,7 @@ impl StartView {
 
         // 复用原生 IME 单行输入框作为分组重命名与模态框输入
         let inline_input = cx.new(|cx| {
-            SearchInput::with_placeholder("请输入名称…", theme, Arc::clone(&visible_flag), cx)
+            SearchInput::with_placeholder(tr::name_hint, theme, Arc::clone(&visible_flag), cx)
         });
         let _inline_sub =
             cx.subscribe(&inline_input, |this: &mut Self, _, ev: &SearchInputEvent, cx| {
@@ -597,20 +598,20 @@ impl StartView {
         // 一站式磁贴启动设置 / 添加路径表单的 4 个原生 IME 输入框
         let form_target_input = cx.new(|cx| {
             SearchInput::with_placeholder(
-                r"文件路径 / https://网址 / shell:AppsFolder\...",
+                tr::path_hint,
                 theme,
                 Arc::clone(&visible_flag),
                 cx,
             )
         });
         let form_args_input = cx.new(|cx| {
-            SearchInput::with_placeholder("可选启动参数（留空表示无参数）", theme, Arc::clone(&visible_flag), cx)
+            SearchInput::with_placeholder(tr::args_hint, theme, Arc::clone(&visible_flag), cx)
         });
         let form_workdir_input = cx.new(|cx| {
-            SearchInput::with_placeholder("留空则自动使用目标所在目录", theme, Arc::clone(&visible_flag), cx)
+            SearchInput::with_placeholder(tr::workdir_hint, theme, Arc::clone(&visible_flag), cx)
         });
         let form_icon_input = cx.new(|cx| {
-            SearchInput::with_placeholder("留空使用默认图标（支持 .png / .ico / .exe）", theme, Arc::clone(&visible_flag), cx)
+            SearchInput::with_placeholder(tr::icon_hint, theme, Arc::clone(&visible_flag), cx)
         });
         let mut _form_subs = Vec::new();
         for inp_ent in [
@@ -1196,7 +1197,7 @@ impl StartView {
             }
             SystemEvent::TrayRefresh => {
                 self.refresh_catalog();
-                self.set_toast("正在刷新应用列表…");
+                self.set_toast(tr::refreshing());
             }
             SystemEvent::TrayOpenConfigDir => {
                 let dir = ConfigStore::dir();
@@ -1222,7 +1223,7 @@ impl StartView {
                         if t.id == tile_id {
                             t.target = Some(folder.clone());
                             self.live.reset_photo_tile(&t.id, Some(&folder));
-                            self.set_toast(format!("已切换照片目录：{}", short_folder_name(&folder)));
+                            self.set_toast(tr::photo_folder(&short_folder_name(&folder)));
                             self.save_config();
                             return;
                         }
@@ -1275,7 +1276,7 @@ impl StartView {
                     Err(reason) => {
                         let short = guess_title_from_target(&target);
                         self.toast = Some(ToastState {
-                            message: format!("无法启动「{short}」：{reason}"),
+                            message: tr::launch_error(&short, &reason),
                             undo_groups: None,
                             created_at: Instant::now(),
                             duration: Duration::from_secs(5),
@@ -1330,7 +1331,11 @@ impl StartView {
 
         // 实时同步底层钩子、托盘图标与全局快捷键
         hook::set_enabled(new_cfg.take_over_win_key, new_cfg.take_over_start_button);
-        if self.cfg.show_tray_icon != new_cfg.show_tray_icon {
+        let language_changed = self.cfg.language != new_cfg.language;
+        if language_changed {
+            crate::win32::integration::refresh_context_label();
+        }
+        if language_changed || self.cfg.show_tray_icon != new_cfg.show_tray_icon {
             update_tray_visible(new_cfg.show_tray_icon);
         }
         if self.cfg.hotkey != new_cfg.hotkey {
@@ -1495,7 +1500,7 @@ impl StartView {
             if let Some(groups) = toast.undo_groups {
                 self.cfg.groups = groups;
                 self.save_config();
-                self.set_toast("已撤销上一步操作");
+                self.set_toast(tr::undone());
             }
         }
     }
@@ -1527,7 +1532,7 @@ impl StartView {
     /// 桌面等位置的快捷方式会先存一份副本，避免原文件被删除后磁贴失效
     fn pin_app(&mut self, name: String, target: String, group_idx: Option<usize>) -> String {
         if self.cfg.groups.is_empty() {
-            self.cfg.groups.push(TileGroup::new("新分组"));
+            self.cfg.groups.push(TileGroup::new(tr::new_group()));
         }
         let gi = group_idx
             .filter(|&i| i < self.cfg.groups.len())
@@ -1536,7 +1541,7 @@ impl StartView {
         let id = tile.id.clone();
         self.cfg.groups[gi].tiles.push(tile);
         self.save_config();
-        self.set_toast(format!("已固定「{name}」"));
+        self.set_toast(tr::pinned_item(&name));
         id
     }
 
@@ -1574,7 +1579,7 @@ impl StartView {
                 self.highlight_tile_id = Some((id, Instant::now()));
             }
             if count > 1 {
-                self.set_toast(format!("已固定 {count} 个项目"));
+                self.set_toast(tr::pinned_count(&count));
             }
         }
     }
@@ -1582,17 +1587,17 @@ impl StartView {
     /// 添加动态磁贴（时钟 / 日历 / 系统监视 / 照片）到右下角的分组
     fn add_live_tile(&mut self, kind: TileKind) {
         if self.cfg.groups.is_empty() {
-            self.cfg.groups.push(TileGroup::new("新分组"));
+            self.cfg.groups.push(TileGroup::new(tr::new_group()));
         }
         let tile = Tile::new_live(kind);
         let id = tile.id.clone();
-        let title = tile.title.clone();
+        let title = tile.display_title().to_owned();
         let gi = self.default_pin_group();
         self.cfg.groups[gi].tiles.push(tile);
         self.save_config();
         let _ = self.live.tick_second(&self.cfg);
         self.highlight_tile_id = Some((id, Instant::now()));
-        self.set_toast(format!("已添加「{title}」动态磁贴"));
+        self.set_toast(tr::added_live(&title));
     }
 
     /// 删除磁贴后收拢布局：压缩受影响分组中的空行，并让同栏下方的分组随之上移
@@ -1631,7 +1636,7 @@ impl StartView {
                 self.reflow_after_tile_removal(&snapshot, &[group_idx]);
                 self.snap_width_to_groups();
                 self.save_config();
-                self.set_undo_toast(format!("已取消固定「{}」", removed.title), snapshot);
+                self.set_undo_toast(tr::unpinned(removed.display_title()), snapshot);
             }
         }
     }
@@ -1649,7 +1654,7 @@ impl StartView {
                     .as_deref()
                     .is_some_and(|p| p.eq_ignore_ascii_case(target));
                 if matched && removed_title.is_none() {
-                    removed_title = Some(t.title.clone());
+                    removed_title = Some(t.display_title().to_owned());
                 }
                 !matched
             });
@@ -1662,7 +1667,7 @@ impl StartView {
             self.reflow_after_tile_removal(&snapshot, &affected);
             self.snap_width_to_groups();
             self.save_config();
-            self.set_undo_toast(format!("已取消固定「{title}」"), snapshot);
+            self.set_undo_toast(tr::unpinned(&title), snapshot);
         }
     }
 
@@ -1707,10 +1712,10 @@ impl StartView {
         let msg = if fate == TileFate::KeepUnnamed {
             // 仅清除分组名称，磁贴与位置保持不变
             self.cfg.groups[group_idx].name.clear();
-            format!("已删除分组「{gname}」，{tile_count} 个磁贴已保留")
+            tr::kept_group(&gname, &tile_count)
         } else {
             let removed = self.cfg.groups.remove(group_idx);
-            let mut msg = format!("已删除「{gname}」");
+            let mut msg = tr::deleted(&gname);
             if let TileFate::MoveTo(t) = fate {
                 // 删除后目标分组的索引（位于被删分组之后的需前移一位）
                 let target_idx = if t > group_idx { t - 1 } else { t };
@@ -1719,7 +1724,7 @@ impl StartView {
                     // 在目标分组最后一行之后按原顺序放入，不回填前面行的空缺
                     append_tiles_after_last_row(target, removed.tiles, metrics.group_cells, metrics);
                     if tile_count > 0 {
-                        msg = format!("已删除「{gname}」，{tile_count} 个磁贴已移至「{target_name}」");
+                        msg = tr::moved_group(&gname, &tile_count, &target_name);
                     }
                 }
             }
@@ -1752,7 +1757,7 @@ impl StartView {
             self.modal = None;
             self.popup = None;
             self.inline_input.update(cx, |inp, cx| {
-                inp.set_placeholder("输入分组名称（可留空）", cx);
+                inp.set_placeholder(tr::group_hint, cx);
                 inp.set_text(current, true, cx);
             });
             let handle = self.inline_input.read(cx).focus_handle(cx);
@@ -1765,7 +1770,7 @@ impl StartView {
         &mut self,
         dialog: ModalDialog,
         initial: String,
-        placeholder: &'static str,
+        placeholder: fn() -> &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1804,6 +1809,7 @@ impl StartView {
                     {
                         if !value.is_empty() {
                             t.title = value;
+                            t.use_default_title = false;
                             self.save_config();
                         }
                     }
@@ -1838,22 +1844,22 @@ impl StartView {
         let theme = self.theme;
         self.form_target_input.update(cx, |inp, cx| {
             inp.update_theme(theme);
-            inp.set_placeholder(r"文件路径 / https://网址 / shell:AppsFolder\...", cx);
+            inp.set_placeholder(tr::path_hint, cx);
             inp.set_text(tile.target.unwrap_or_default(), false, cx);
         });
         self.form_args_input.update(cx, |inp, cx| {
             inp.update_theme(theme);
-            inp.set_placeholder("可选启动参数（留空表示无参数）", cx);
+            inp.set_placeholder(tr::args_hint, cx);
             inp.set_text(tile.arguments.unwrap_or_default(), false, cx);
         });
         self.form_workdir_input.update(cx, |inp, cx| {
             inp.update_theme(theme);
-            inp.set_placeholder("留空则自动使用目标所在目录", cx);
+            inp.set_placeholder(tr::workdir_hint, cx);
             inp.set_text(tile.working_directory.unwrap_or_default(), false, cx);
         });
         self.form_icon_input.update(cx, |inp, cx| {
             inp.update_theme(theme);
-            inp.set_placeholder("留空使用默认图标（支持 .png / .ico / .exe）", cx);
+            inp.set_placeholder(tr::icon_hint, cx);
             inp.set_text(tile.custom_icon.unwrap_or_default(), false, cx);
         });
         self.modal = Some(ModalDialog::TileLaunchSettings {
@@ -1872,12 +1878,12 @@ impl StartView {
         let theme = self.theme;
         self.form_target_input.update(cx, |inp, cx| {
             inp.update_theme(theme);
-            inp.set_placeholder("输入网址（如 https://...）或本地文件 / 文件夹路径", cx);
+            inp.set_placeholder(tr::url_hint, cx);
             inp.set_text("", false, cx);
         });
         self.form_args_input.update(cx, |inp, cx| {
             inp.update_theme(theme);
-            inp.set_placeholder("磁贴名称（留空则自动识别域名或文件名）", cx);
+            inp.set_placeholder(tr::title_hint, cx);
             inp.set_text("", false, cx);
         });
         self.modal = Some(ModalDialog::AddUrlOrPath);
@@ -1908,7 +1914,7 @@ impl StartView {
                         tile_idx,
                         run_as_admin,
                     });
-                    self.set_toast("启动目标不能为空");
+                    self.set_toast(tr::empty_target());
                     return;
                 }
                 if let Some(t) = self
@@ -1945,7 +1951,7 @@ impl StartView {
                         self.icons.invalidate_target(&icon_txt);
                     }
                     self.save_config();
-                    self.set_toast("已保存磁贴启动设置");
+                    self.set_toast(tr::launch_saved());
                 }
             }
             ModalDialog::AddUrlOrPath => {
@@ -1953,7 +1959,7 @@ impl StartView {
                 let name_txt = self.form_args_input.read(cx).text().trim().to_string();
                 if target_txt.is_empty() {
                     self.modal = Some(ModalDialog::AddUrlOrPath);
-                    self.set_toast("请输入网址或路径");
+                    self.set_toast(tr::empty_path());
                     return;
                 }
                 let final_title = if name_txt.is_empty() {
@@ -1985,7 +1991,7 @@ impl StartView {
             admin,
             Some((self.event_tx.clone(), self.last_show_at)),
         ) {
-            self.set_toast("无法启动，请检查启动路径后重试");
+            self.set_toast(tr::bad_path());
         }
     }
 
@@ -2019,7 +2025,7 @@ impl StartView {
                         tile.run_as_admin,
                     );
                 } else {
-                    self.set_toast("未设置启动路径，请修改磁贴启动设置或取消固定");
+                    self.set_toast(tr::no_path());
                 }
             }
         }
@@ -2732,7 +2738,7 @@ impl StartView {
         if self.cfg.rail_user {
             let p = user_dir.clone();
             bottom = bottom.child(
-                rail_button("rail-user", "用户文件夹", t)
+                rail_button("rail-user", tr::user_folder(), t)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         launch(&p, None, false);
                         this.hide_start();
@@ -2744,7 +2750,7 @@ impl StartView {
         if self.cfg.rail_docs {
             let p = docs_dir.clone();
             bottom = bottom.child(
-                rail_button("rail-docs", "文档", t)
+                rail_button("rail-docs", tr::documents(), t)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         launch(&p, None, false);
                         this.hide_start();
@@ -2756,7 +2762,7 @@ impl StartView {
         if self.cfg.rail_pics {
             let p = pics_dir.clone();
             bottom = bottom.child(
-                rail_button("rail-pics", "图片", t)
+                rail_button("rail-pics", tr::pictures(), t)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         launch(&p, None, false);
                         this.hide_start();
@@ -2767,7 +2773,7 @@ impl StartView {
         }
         if self.cfg.rail_settings {
             bottom = bottom.child(
-                rail_button("rail-settings", "Windows 设置", t)
+                rail_button("rail-settings", tr::windows_settings(), t)
                     .on_click(cx.listener(|this, _, _, cx| {
                         launch("ms-settings:", None, false);
                         this.hide_start();
@@ -2778,7 +2784,7 @@ impl StartView {
         }
         // 电源按钮（始终显示）
         bottom = bottom.child(
-            rail_button("rail-power", "电源", t)
+            rail_button("rail-power", tr::power(), t)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.popup = match this.popup {
                         Some(PopupMenu::Power) => None,
@@ -2790,9 +2796,9 @@ impl StartView {
         );
 
         let toggle_tip = if self.cfg.app_list_collapsed {
-            "展开所有应用"
+            tr::expand_apps()
         } else {
-            "收起所有应用"
+            tr::collapse_apps()
         };
 
         div()
@@ -2856,7 +2862,7 @@ impl StartView {
                         .px(px(4.0))
                         .cursor_pointer()
                         .tooltip_show_delay(Duration::from_millis(250))
-                        .tooltip(build_tooltip("清空搜索", t))
+                        .tooltip(build_tooltip(tr::clear_search(), t))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.search_input.update(cx, |inp, cx| inp.clear(cx));
@@ -2874,7 +2880,7 @@ impl StartView {
             .pb(px(6.0))
             .text_size(px(12.5))
             .text_color(t.fg_muted)
-            .child(if is_searching { "搜索结果" } else { "所有应用" });
+            .child(if is_searching { tr::results() } else { tr::all_apps() });
 
         // 收集当前存在的字母分组，供字母快速跳转面板启用/灰显判断
         let mut present_letters: HashSet<String> = HashSet::new();
@@ -2907,7 +2913,7 @@ impl StartView {
                             .cursor_pointer()
                             .hover(move |s| s.bg(t.hover_fill))
                             .tooltip_show_delay(Duration::from_millis(350))
-                            .tooltip(build_tooltip("点击按首字母快速跳转", t))
+                            .tooltip(build_tooltip(tr::jump(), t))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.letter_overlay = true;
                                 cx.notify();
@@ -3195,7 +3201,7 @@ impl StartView {
         );
 
         let now = chrono::Local::now();
-        let weekday_str = weekday_zh(now.weekday());
+        let weekday_str = weekday_label(now.weekday());
         let sys = self.live.sys;
 
         let hold_h = self
@@ -3335,7 +3341,7 @@ impl StartView {
                                     .truncate()
                                     .text_size(px(12.0))
                                     .text_color(t.fg_muted)
-                                    .child("点击命名或按住拖动分组…"),
+                                    .child(tr::group_drag()),
                             )
                         })
                         .into_any_element()
@@ -3354,7 +3360,7 @@ impl StartView {
                             .cursor_pointer()
                             .hover(move |s| s.bg(t.hover_fill))
                             .tooltip_show_delay(Duration::from_millis(250))
-                            .tooltip(build_tooltip("删除分组", t))
+                            .tooltip(build_tooltip(tr::delete_group(), t))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation()
                             })
@@ -3461,7 +3467,7 @@ impl StartView {
                                     }))
                                     .text_color(tile_fg)
                                     .opacity(0.85)
-                                    .child(format!("{} {}", now.format("%-m月%-d日"), weekday_str)),
+                                    .child(format!("{} {}", now.format(tr::month_day()), weekday_str)),
                             )
                         })
                         .into_any_element(),
@@ -3510,7 +3516,7 @@ impl StartView {
                                     .text_size(px(11.0))
                                     .text_color(tile_fg)
                                     .opacity(0.75)
-                                    .child(now.format("%Y年%-m月").to_string()),
+                                    .child(now.format(tr::year_month()).to_string()),
                             )
                         })
                         .into_any_element(),
@@ -3585,7 +3591,7 @@ impl StartView {
                                                 .justify_between()
                                                 .text_size(px(11.0))
                                                 .text_color(tile_fg)
-                                                .child("内存")
+                                                .child(tr::memory())
                                                 .child(format!("{:.0}%", mem_pct)),
                                         )
                                         .child(
@@ -3656,7 +3662,7 @@ impl StartView {
                                                     .text_size(px(11.0))
                                                     .line_height(px(14.0))
                                                     .text_color(rgba(0xFFFFFFFF))
-                                                    .child(tile.title.clone()),
+                                                    .child(tile.display_title().to_owned()),
                                             ),
                                     )
                                 })
@@ -3675,7 +3681,7 @@ impl StartView {
                                         div()
                                             .text_size(px(11.0))
                                             .text_color(tile_fg)
-                                            .child(tile.title.clone()),
+                                            .child(tile.display_title().to_owned()),
                                     )
                                 })
                                 .into_any_element()
@@ -3753,7 +3759,7 @@ impl StartView {
                                                     .text_size(px(11.0))
                                                     .line_height(px(14.0))
                                                     .text_color(rgba(0xFFFFFFFF))
-                                                    .child(tile.title.clone()),
+                                                    .child(tile.display_title().to_owned()),
                                             ),
                                     )
                                 })
@@ -3798,7 +3804,7 @@ impl StartView {
                                             .text_size(px(title_font))
                                             .line_height(px(line_h))
                                             .text_color(tile_fg)
-                                            .child(tile.title.clone()),
+                                            .child(tile.display_title().to_owned()),
                                     )
                                 })
                                 .into_any_element()
@@ -4099,7 +4105,7 @@ impl StartView {
                                         .shadow_md()
                                         .text_size(px(11.5))
                                         .text_color(t.fg)
-                                        .child("已固定"),
+                                        .child(tr::pinned()),
                                 )
                             })
                             .into_any_element(),
@@ -4180,7 +4186,7 @@ impl StartView {
                                     .text_size(px(ghost_font))
                                     .line_height(px(ghost_line_h))
                                     .text_color(fg)
-                                    .child(tile.title.clone()),
+                                    .child(tile.display_title().to_owned()),
                             )
                         })
                         .into_any_element(),
@@ -4240,7 +4246,7 @@ impl StartView {
                 }
 
                 let title_text = if d.ghost_group.name.trim().is_empty() {
-                    "分组".to_string()
+                    tr::group().to_string()
                 } else {
                     d.ghost_group.name.clone()
                 };
@@ -4437,7 +4443,8 @@ impl StartView {
         let mut card = div()
             .id("popup-menu-card")
             .occlude()
-            .w(px(224.0))
+            // 英文四等分按钮需要容纳 Calendar、Medium 等完整单词。
+            .w(px(if tr::is_english() { 276.0 } else { 224.0 }))
             .p(px(5.0))
             .rounded(px(if t.win11_round { 8.0 } else { 0.0 }))
             .bg(t.menu_bg)
@@ -4483,7 +4490,7 @@ impl StartView {
                     .child(menu_item(
                         "pwr-lock".into(),
                         Some("\u{E72E}"),
-                        "锁定".into(),
+                        tr::lock().into(),
                         Box::new(|this, _, _| {
                             this.hide_start();
                             power_lock();
@@ -4492,7 +4499,7 @@ impl StartView {
                     .child(menu_item(
                         "pwr-sleep".into(),
                         Some("\u{E708}"),
-                        "睡眠".into(),
+                        tr::sleep().into(),
                         Box::new(|this, _, _| {
                             this.hide_start();
                             power_sleep();
@@ -4501,7 +4508,7 @@ impl StartView {
                     .child(menu_item(
                         "pwr-signout".into(),
                         Some("\u{F3B1}"),
-                        "注销".into(),
+                        tr::sign_out().into(),
                         Box::new(|this, _, _| {
                             this.hide_start();
                             power_sign_out();
@@ -4510,7 +4517,7 @@ impl StartView {
                     .child(menu_item(
                         "pwr-restart".into(),
                         Some("\u{E777}"),
-                        "重启".into(),
+                        tr::restart().into(),
                         Box::new(|this, _, _| {
                             this.hide_start();
                             power_restart();
@@ -4519,7 +4526,7 @@ impl StartView {
                     .child(menu_item(
                         "pwr-shutdown".into(),
                         Some("\u{E7E8}"),
-                        "关机".into(),
+                        tr::shutdown().into(),
                         Box::new(|this, _, _| {
                             this.hide_start();
                             power_shutdown();
@@ -4554,7 +4561,7 @@ impl StartView {
                     .child(choice_item(
                         "tile-size",
                         Some("\u{E740}"),
-                        "磁贴大小",
+                        tr::tile_size(),
                         [
                             TileSize::Small,
                             TileSize::Medium,
@@ -4581,12 +4588,12 @@ impl StartView {
                     .child(separator());
 
                 // 重命名、隐藏/显示标题
-                let title_for_rename = tile.title.clone();
+                let title_for_rename = tile.display_title().to_owned();
                 card = card
                     .child(menu_item(
                         "tile-rename".into(),
                         Some("\u{E8AC}"),
-                        "重命名…".into(),
+                        tr::rename().into(),
                         Box::new(move |this, window, cx| {
                             this.begin_modal_input(
                                 ModalDialog::RenameTile {
@@ -4594,7 +4601,7 @@ impl StartView {
                                     tile_idx,
                                 },
                                 title_for_rename.clone(),
-                                "输入磁贴显示标题",
+                                tr::rename_hint,
                                 window,
                                 cx,
                             );
@@ -4603,7 +4610,7 @@ impl StartView {
                     .child(toggle_item(
                         "tile-toggle-title".into(),
                         Some("\u{E8D2}"),
-                        "显示磁贴标题".into(),
+                        tr::show_titles().into(),
                         tile.show_title,
                         Box::new(move |this, _, _| {
                             if let Some(tl) = this
@@ -4624,7 +4631,7 @@ impl StartView {
                     card = card.child(toggle_item(
                         "tile-toggle-live".into(),
                         Some("\u{E768}"),
-                        "动态磁贴".into(),
+                        tr::live().into(),
                         live_on,
                         Box::new(move |this, _, _| {
                             if let Some(tl) = this
@@ -4645,12 +4652,12 @@ impl StartView {
                         card = card.child(menu_item(
                             "tile-pick-photos".into(),
                             Some("\u{E8B7}"),
-                            "选择照片文件夹…".into(),
+                            tr::choose_photos().into(),
                             Box::new(move |this, _, _| {
                                 let tx = this.event_tx.clone();
                                 let id = tid.clone();
                                 pick_folder_async(
-                                    "选择照片轮播文件夹",
+                                    tr::slideshow(),
                                     cur_dir.clone(),
                                     move |folder| {
                                         let _ = tx.try_send(SystemEvent::PhotoFolderPicked {
@@ -4692,7 +4699,7 @@ impl StartView {
                         .justify_center()
                         .cursor_pointer()
                         .tooltip_show_delay(Duration::from_millis(200))
-                        .tooltip(build_tooltip("恢复默认颜色", t))
+                        .tooltip(build_tooltip(tr::reset_color(), t))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(tl) = this
                                 .cfg
@@ -4731,7 +4738,7 @@ impl StartView {
                             })
                             .cursor_pointer()
                             .tooltip_show_delay(Duration::from_millis(200))
-                            .tooltip(build_tooltip(*c_name, t))
+                            .tooltip(build_tooltip(c_name(), t))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(tl) = this
                                     .cfg
@@ -4761,7 +4768,7 @@ impl StartView {
                             .text_size(px(13.0))
                             .text_color(t.fg)
                             .child(fluent_icon("\u{E790}", 13.5, t.fg))
-                            .child("磁贴颜色"),
+                            .child(tr::tile_color()),
                     )
                     .child(swatches)
                     .child(separator());
@@ -4771,7 +4778,7 @@ impl StartView {
                     card = card.child(menu_item(
                         "tile-launch-settings".into(),
                         Some("\u{E70F}"),
-                        "启动设置…".into(),
+                        tr::launch_settings().into(),
                         Box::new(move |this, window, cx| {
                             this.open_tile_launch_settings(group_idx, tile_idx, window, cx);
                         }),
@@ -4784,7 +4791,7 @@ impl StartView {
                         card = card.child(menu_item(
                             "tile-admin".into(),
                             Some("\u{E7EF}"),
-                            "以管理员身份运行".into(),
+                            tr::admin().into(),
                             Box::new(move |this, _, _| {
                                 this.launch_app_item(
                                     &p_admin,
@@ -4798,7 +4805,7 @@ impl StartView {
                             card = card.child(menu_item(
                                 "tile-loc".into(),
                                 Some("\u{E838}"),
-                                "打开文件位置".into(),
+                                tr::location().into(),
                                 Box::new(move |this, _, _| {
                                     open_location(&p);
                                     if !this.cfg.keep_open_after_launch {
@@ -4813,7 +4820,7 @@ impl StartView {
                 card = card.child(menu_item(
                     "tile-unpin".into(),
                     Some("\u{E77A}"),
-                    "取消固定".into(),
+                    tr::unpin().into(),
                     Box::new(move |this, _, _| {
                         this.unpin_tile(group_idx, tile_idx);
                     }),
@@ -4836,7 +4843,7 @@ impl StartView {
                     .child(menu_item(
                         "app-open".into(),
                         Some("\u{E8A7}"),
-                        "打开".into(),
+                        tr::open().into(),
                         Box::new(move |this, _, _| {
                             this.launch_app_item(&t_open, None, None, false);
                         }),
@@ -4845,7 +4852,7 @@ impl StartView {
                         menu_item(
                             "app-unpin".into(),
                             Some("\u{E77A}"),
-                            "从开始屏幕取消固定".into(),
+                            tr::unpin_start().into(),
                             Box::new(move |this, _, _| {
                                 this.unpin_by_target(&t_pin);
                             }),
@@ -4854,7 +4861,7 @@ impl StartView {
                         menu_item(
                             "app-pin".into(),
                             Some("\u{E840}"),
-                            "固定到开始屏幕".into(),
+                            tr::pin_start().into(),
                             Box::new(move |this, _, _| {
                                 this.pin_app(n_pin.clone(), t_pin.clone(), None);
                             }),
@@ -4863,7 +4870,7 @@ impl StartView {
                     .child(menu_item(
                         "app-admin".into(),
                         Some("\u{E7EF}"),
-                        "以管理员身份运行".into(),
+                        tr::admin().into(),
                         Box::new(move |this, _, _| {
                             this.launch_app_item(&t_admin, None, None, true);
                         }),
@@ -4873,7 +4880,7 @@ impl StartView {
                     card = card.child(menu_item(
                         "app-loc".into(),
                         Some("\u{E838}"),
-                        "打开文件位置".into(),
+                        tr::location().into(),
                         Box::new(move |this, _, _| {
                             open_location(&t_loc);
                             this.hide_start();
@@ -4884,7 +4891,7 @@ impl StartView {
                     card = card.child(separator()).child(menu_item(
                         "app-del-lnk".into(),
                         Some("\u{E74D}"),
-                        "删除快捷方式…".into(),
+                        tr::delete_link().into(),
                         Box::new(move |this, _, _| {
                             this.modal = Some(ModalDialog::DeleteShortcut {
                                 name: n_del.clone(),
@@ -4907,10 +4914,10 @@ impl StartView {
                     .gap(px(4.0))
                     .children(
                         [
-                            ("时钟", TileKind::Clock),
-                            ("日历", TileKind::Calendar),
-                            ("监视", TileKind::System),
-                            ("照片", TileKind::Photos),
+                            (tr::clock(), TileKind::Clock),
+                            (tr::calendar(), TileKind::Calendar),
+                            (tr::monitor_tile(), TileKind::System),
+                            (tr::photos(), TileKind::Photos),
                         ]
                         .into_iter()
                         .map(|(lbl, kind)| {
@@ -4941,17 +4948,17 @@ impl StartView {
                     .child(menu_item(
                         "cv-new-group".into(),
                         Some("\u{E710}"),
-                        "新建分组".into(),
+                        tr::create_group().into(),
                         Box::new(|this, _, _| {
                             let idx = this.cfg.groups.len() + 1;
-                            this.cfg.groups.push(TileGroup::new(format!("分组 {idx}")));
+                            this.cfg.groups.push(TileGroup::new(tr::numbered_group(&idx)));
                             this.save_config();
                         }),
                     ))
                     .child(menu_item(
                         "cv-add-url".into(),
                         Some("\u{E71B}"),
-                        "添加网址 / 路径…".into(),
+                        tr::add_url().into(),
                         Box::new(|this, window, cx| {
                             this.open_add_url_dialog(window, cx);
                         }),
@@ -4967,15 +4974,15 @@ impl StartView {
                             .text_size(px(13.0))
                             .text_color(t.fg)
                             .child(fluent_icon("\u{E768}", 13.5, t.fg))
-                            .child("添加动态磁贴"),
+                            .child(tr::add_live()),
                     )
                     .child(live_row)
                     .child(separator())
                     .child(choice_item(
                         "cv-layout",
                         Some("\u{F0E2}"),
-                        "图标布局",
-                        [("Stacked", "上图下文"), ("Fill", "铺满")]
+                        tr::icon_layout(),
+                        [("Stacked", tr::stack()), ("Fill", tr::cover())]
                             .into_iter()
                             .map(|(value, lbl)| {
                                 let active = if value == "Fill" {
@@ -4996,8 +5003,8 @@ impl StartView {
                     .child(choice_item(
                         "cv-theme",
                         Some("\u{E706}"),
-                        "主题",
-                        [("System", "跟随系统"), ("Light", "浅色"), ("Dark", "深色")]
+                        tr::theme(),
+                        [("System", tr::system()), ("Light", tr::light()), ("Dark", tr::dark())]
                             .into_iter()
                             .map(|(value, lbl)| {
                                 let active = match self.cfg.theme.as_str() {
@@ -5017,16 +5024,16 @@ impl StartView {
                     .child(menu_item(
                         "cv-refresh".into(),
                         Some("\u{E72C}"),
-                        "刷新应用列表".into(),
+                        tr::refresh_apps().into(),
                         Box::new(|this, _, _| {
                             this.refresh_catalog();
-                            this.set_toast("正在刷新应用列表…");
+                            this.set_toast(tr::refreshing());
                         }),
                     ))
                     .child(menu_item(
                         "cv-cfg".into(),
                         Some("\u{E838}"),
-                        "打开配置文件夹".into(),
+                        tr::config_folder().into(),
                         Box::new(|this, _, _| {
                             let dir = ConfigStore::dir();
                             let _ = std::fs::create_dir_all(&dir);
@@ -5040,7 +5047,7 @@ impl StartView {
                     .child(menu_item(
                         "cv-settings".into(),
                         Some("\u{E713}"),
-                        "TileStart 设置…".into(),
+                        tr::settings_menu().into(),
                         Box::new(|this, _, _| {
                             let _ = this.event_tx.try_send(SystemEvent::OpenSettings);
                         }),
@@ -5048,7 +5055,7 @@ impl StartView {
                     .child(menu_item(
                         "cv-exit".into(),
                         Some("\u{E7E8}"),
-                        "退出 TileStart".into(),
+                        tr::quit().into(),
                         Box::new(|this, _, cx| {
                             this.save_config();
                             hook::stop_hooks();
@@ -5114,7 +5121,7 @@ impl StartView {
                 .flex()
                 .flex_col()
                 .gap(px(12.0))
-                .child(div().text_size(px(15.0)).text_color(t.fg).child("重命名磁贴"))
+                .child(div().text_size(px(15.0)).text_color(t.fg).child(tr::rename_tile()))
                 .child(
                     div()
                         .h(px(34.0))
@@ -5146,7 +5153,7 @@ impl StartView {
                                     this.modal = None;
                                     cx.notify();
                                 }))
-                                .child("取消"),
+                                .child(tr::cancel()),
                         )
                         .child(
                             div()
@@ -5162,7 +5169,7 @@ impl StartView {
                                     this.commit_inline_edit(cx);
                                     cx.notify();
                                 }))
-                                .child("确定"),
+                                .child(tr::ok()),
                         ),
                 ),
 
@@ -5176,8 +5183,8 @@ impl StartView {
                     .groups
                     .get(group_idx)
                     .and_then(|g| g.tiles.get(tile_idx))
-                    .map(|tl| tl.title.clone())
-                    .unwrap_or_else(|| "磁贴".to_string());
+                    .map(|tl| tl.display_title().to_owned())
+                    .unwrap_or_else(|| tr::tile().to_string());
                 let cur_icon_txt = self.form_icon_input.read(cx).text().trim().to_string();
                 let cur_target_txt = self.form_target_input.read(cx).text().trim().to_string();
                 let preview_src = if !cur_icon_txt.is_empty() {
@@ -5207,7 +5214,7 @@ impl StartView {
                                 div()
                                     .text_size(px(15.0))
                                     .text_color(t.fg)
-                                    .child(format!("磁贴启动设置 · {tile_title}")),
+                                    .child(tr::launch_title(&tile_title)),
                             ),
                     )
                     // 1. 目标路径 / 网址
@@ -5220,7 +5227,7 @@ impl StartView {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(t.fg_muted)
-                                    .child("目标（程序路径 / 文件夹 / 网址 / UWP）"),
+                                    .child(tr::target()),
                             )
                             .child(
                                 div()
@@ -5254,8 +5261,8 @@ impl StartView {
                                                     .and_then(|p| p.to_str())
                                                     .map(str::to_string);
                                                 pick_file_async(
-                                                    "选择启动目标文件",
-                                                    "可执行程序与快捷方式",
+                                                    tr::pick_target(),
+                                                    tr::executables(),
                                                     "*.exe;*.lnk;*.bat;*.cmd;*.ps1;*.msc",
                                                     init,
                                                     move |path| {
@@ -5268,7 +5275,7 @@ impl StartView {
                                                     },
                                                 );
                                             }))
-                                            .child("浏览…"),
+                                            .child(tr::browse()),
                                     ),
                             ),
                     )
@@ -5282,7 +5289,7 @@ impl StartView {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(t.fg_muted)
-                                    .child("启动参数（可选，支持 %环境变量%）"),
+                                    .child(tr::arguments()),
                             )
                             .child(
                                 div()
@@ -5301,7 +5308,7 @@ impl StartView {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(t.fg_muted)
-                                    .child("工作目录（可选，留空自动使用目标所在目录）"),
+                                    .child(tr::workdir()),
                             )
                             .child(
                                 div()
@@ -5337,7 +5344,7 @@ impl StartView {
                                                     None
                                                 };
                                                 pick_folder_async(
-                                                    "选择启动工作目录",
+                                                    tr::pick_workdir(),
                                                     init,
                                                     move |path| {
                                                         let _ = tx.try_send(
@@ -5349,7 +5356,7 @@ impl StartView {
                                                     },
                                                 );
                                             }))
-                                            .child("浏览…"),
+                                            .child(tr::browse()),
                                     ),
                             ),
                     )
@@ -5363,7 +5370,7 @@ impl StartView {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(t.fg_muted)
-                                    .child("自定义图标（可选，支持 .png / .ico / .webp / .exe）"),
+                                    .child(tr::custom_icon()),
                             )
                             .child(
                                 div()
@@ -5408,8 +5415,8 @@ impl StartView {
                                             .on_click(cx.listener(|this, _, _, _| {
                                                 let tx = this.event_tx.clone();
                                                 pick_file_async(
-                                                    "选择磁贴自定义图标",
-                                                    "图标与图片文件",
+                                                    tr::pick_icon(),
+                                                    tr::icons(),
                                                     "*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp;*.exe",
                                                     Some(pictures_dir()),
                                                     move |path| {
@@ -5422,7 +5429,7 @@ impl StartView {
                                                     },
                                                 );
                                             }))
-                                            .child("选择…"),
+                                            .child(tr::choose()),
                                     )
                                     .when(has_custom_icon, |el| {
                                         el.child(
@@ -5442,7 +5449,7 @@ impl StartView {
                                                         .update(cx, |inp, cx| inp.clear(cx));
                                                     cx.notify();
                                                 }))
-                                                .child("清除"),
+                                                .child(tr::clear()),
                                         )
                                     }),
                             ),
@@ -5458,7 +5465,7 @@ impl StartView {
                                 div()
                                     .text_size(px(13.0))
                                     .text_color(t.fg)
-                                    .child("始终以管理员身份运行"),
+                                    .child(tr::always_admin()),
                             )
                             .child(
                                 div()
@@ -5527,7 +5534,7 @@ impl StartView {
                                         this.modal = None;
                                         cx.notify();
                                     }))
-                                    .child("取消"),
+                                    .child(tr::cancel()),
                             )
                             .child(
                                 div()
@@ -5543,7 +5550,7 @@ impl StartView {
                                         this.commit_modal_form(cx);
                                         cx.notify();
                                     }))
-                                    .child("保存"),
+                                    .child(tr::save()),
                             ),
                     )
             }
@@ -5556,7 +5563,7 @@ impl StartView {
                     div()
                         .text_size(px(15.0))
                         .text_color(t.fg)
-                        .child("添加网址 / 路径磁贴"),
+                        .child(tr::add_tile()),
                 )
                 .child(
                     div()
@@ -5567,7 +5574,7 @@ impl StartView {
                             div()
                                 .text_size(px(12.0))
                                 .text_color(t.fg_muted)
-                                .child("网址或本地路径"),
+                                .child(tr::url()),
                         )
                         .child(
                             div()
@@ -5590,8 +5597,8 @@ impl StartView {
                                         .on_click(cx.listener(|this, _, _, _| {
                                             let tx = this.event_tx.clone();
                                             pick_file_async(
-                                                "选择程序或文件",
-                                                "可执行程序与文件",
+                                                tr::pick_program(),
+                                                tr::programs(),
                                                 "*.exe;*.lnk;*.bat;*.cmd;*.ps1",
                                                 None,
                                                 move |path| {
@@ -5604,7 +5611,7 @@ impl StartView {
                                                 },
                                             );
                                         }))
-                                        .child("浏览…"),
+                                        .child(tr::browse()),
                                 ),
                         ),
                 )
@@ -5617,7 +5624,7 @@ impl StartView {
                             div()
                                 .text_size(px(12.0))
                                 .text_color(t.fg_muted)
-                                .child("磁贴名称（留空自动识别）"),
+                                .child(tr::tile_name()),
                         )
                         .child(
                             div()
@@ -5646,7 +5653,7 @@ impl StartView {
                                     this.modal = None;
                                     cx.notify();
                                 }))
-                                .child("取消"),
+                                .child(tr::cancel()),
                         )
                         .child(
                             div()
@@ -5662,7 +5669,7 @@ impl StartView {
                                     this.commit_modal_form(cx);
                                     cx.notify();
                                 }))
-                                .child("添加"),
+                                .child(tr::add()),
                         ),
                 ),
             ModalDialog::DeleteGroup { group_idx, fate } => {
@@ -5733,12 +5740,12 @@ impl StartView {
                     tiles.sort_by_key(|t| (t.row.unwrap_or(i32::MAX), t.col.unwrap_or(i32::MAX)));
                     let names: Vec<&str> = tiles
                         .iter()
-                        .map(|t| t.title.trim())
+                        .map(|t| t.display_title().trim())
                         .filter(|s| !s.is_empty())
                         .take(3)
                         .collect();
                     if names.is_empty() {
-                        "（空分组）".to_string()
+                        tr::empty_group().to_string()
                     } else if g.tiles.len() > names.len() {
                         format!("{}…", names.join("、"))
                     } else {
@@ -5800,7 +5807,7 @@ impl StartView {
                                                         .flex_shrink_0()
                                                         .text_size(px(11.5))
                                                         .text_color(t.fg_muted)
-                                                        .child(format!("{} 个磁贴", g.tiles.len())),
+                                                        .child(tr::tile_count(&g.tiles.len())),
                                                 ),
                                         )
                                         .child(
@@ -5832,8 +5839,8 @@ impl StartView {
                         "del-grp-move",
                         moving,
                         t.accent,
-                        "移至其他分组".to_string(),
-                        format!("{count} 个磁贴会追加到所选分组末尾"),
+                        tr::move_to().to_string(),
+                        tr::move_help(&count),
                         next,
                     )
                 } else {
@@ -5841,8 +5848,8 @@ impl StartView {
                         "del-grp-keep",
                         fate == TileFate::KeepUnnamed,
                         t.accent,
-                        "保留磁贴".to_string(),
-                        "没有其他分组，磁贴保留在原位并改为未命名分组".to_string(),
+                        tr::keep().to_string(),
+                        tr::keep_help().to_string(),
                         TileFate::KeepUnnamed,
                     )
                 };
@@ -5850,18 +5857,17 @@ impl StartView {
                     "del-grp-delete",
                     fate == TileFate::Delete,
                     danger,
-                    format!("连同 {count} 个磁贴一起删除"),
-                    "取消固定组内全部磁贴（不会卸载应用）".to_string(),
+                    tr::delete_tiles(&count),
+                    tr::delete_help().to_string(),
                     TileFate::Delete,
                 );
 
                 let confirm_label = match fate {
-                    TileFate::MoveTo(i) => format!(
-                        "删除并移至「{}」",
-                        self.cfg.groups.get(i).map(group_display_name).unwrap_or_default()
+                    TileFate::MoveTo(i) => tr::move_confirm(
+                        self.cfg.groups.get(i).map(group_display_name).unwrap_or_default(),
                     ),
-                    TileFate::KeepUnnamed => "删除分组".to_string(),
-                    TileFate::Delete => "全部删除".to_string(),
+                    TileFate::KeepUnnamed => tr::delete_group().to_string(),
+                    TileFate::Delete => tr::delete_all().to_string(),
                 };
                 let confirm_bg = if fate == TileFate::Delete { danger } else { t.accent };
 
@@ -5897,15 +5903,13 @@ impl StartView {
                                         div()
                                             .text_size(px(15.0))
                                             .text_color(t.fg)
-                                            .child(format!("删除分组「{gname}」？")),
+                                            .child(tr::delete_question(&gname)),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(12.5))
                                             .text_color(t.fg_muted)
-                                            .child(format!(
-                                                "此分组包含 {count} 个磁贴，删除后 6 秒内可撤销。"
-                                            )),
+                                            .child(tr::undo_help(count)),
                                     ),
                             ),
                     )
@@ -5919,7 +5923,7 @@ impl StartView {
                                 div()
                                     .text_size(px(12.0))
                                     .text_color(t.fg_muted)
-                                    .child("组内磁贴如何处理"),
+                                    .child(tr::tile_action()),
                             )
                             .child(keep_card)
                             .when_some(target_list, |el, list| el.child(list))
@@ -5946,7 +5950,7 @@ impl StartView {
                                         this.modal = None;
                                         cx.notify();
                                     }))
-                                    .child("取消"),
+                                    .child(tr::cancel()),
                             )
                             .child(
                                 div()
@@ -5982,13 +5986,13 @@ impl StartView {
                         div()
                             .text_size(px(15.0))
                             .text_color(t.fg)
-                            .child(format!("删除快捷方式「{name}」？")),
+                            .child(tr::link_question(&name)),
                     )
                     .child(
                         div()
                             .text_size(px(12.5))
                             .text_color(t.fg_muted)
-                            .child("将把开始菜单中的该 .lnk 快捷方式移入回收站，不会卸载程序本身。"),
+                            .child(tr::link_help()),
                     )
                     .child(
                         div()
@@ -6009,7 +6013,7 @@ impl StartView {
                                         this.modal = None;
                                         cx.notify();
                                     }))
-                                    .child("取消"),
+                                    .child(tr::cancel()),
                             )
                             .child(
                                 div()
@@ -6029,15 +6033,13 @@ impl StartView {
                                         }
                                         if move_to_recycle_bin(&target_del) {
                                             this.refresh_catalog();
-                                            this.set_toast(format!(
-                                                "已将「{name_del}」快捷方式移入回收站"
-                                            ));
+                                            this.set_toast(tr::recycled(&name_del));
                                         } else {
-                                            this.set_toast("删除失败（可能需要管理员权限）");
+                                            this.set_toast(tr::recycle_failed());
                                         }
                                         cx.notify();
                                     }))
-                                    .child("移入回收站"),
+                                    .child(tr::recycle()),
                             ),
                     )
             }
@@ -6237,7 +6239,7 @@ impl Render for StartView {
                                 cx.stop_propagation();
                                 cx.notify();
                             }))
-                            .child("撤销"),
+                            .child(tr::undo()),
                     )
                 })
                 .child(

@@ -8,6 +8,7 @@
 
 mod catalog;
 mod config;
+mod i18n;
 mod icon;
 mod layout;
 mod live;
@@ -16,6 +17,7 @@ mod ui;
 mod updater;
 mod win32;
 
+use crate::i18n as tr;
 use config::ConfigStore;
 use crossbeam_channel::unbounded;
 use gpui::{
@@ -76,6 +78,8 @@ fn main() {
 
     // 加载与 C# 版兼容的配置
     let mut cfg = ConfigStore::load();
+    tr::activate(&cfg.language);
+    win32::integration::refresh_context_label();
     // 趁原快捷方式还在，为旧版本固定的磁贴补存副本，并同步更新开始菜单快捷方式的备份
     if shortcut::migrate_tiles(&mut cfg) {
         ConfigStore::save(&cfg);
@@ -112,11 +116,8 @@ fn main() {
                             Some(Box::new(move |info| {
                                 if notified_before.as_deref() != Some(info.version_str.as_str()) {
                                     win32::shell::show_tray_balloon(
-                                        "TileStart 有新版本可用",
-                                        &format!(
-                                            "发现新版本 v{}，可在设置中心「关于」页一键更新。",
-                                            info.version_str
-                                        ),
+                                        tr::update_notification(),
+                                        &tr::update_hint(&info.version_str),
                                     );
                                     let mut c = ConfigStore::load();
                                     c.notified_update = Some(info.version_str);

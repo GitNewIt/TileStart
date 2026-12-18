@@ -3,6 +3,7 @@
 //! 完全兼容 C# 版 `%APPDATA%\TileStart\config.json`（PascalCase 字段名与枚举字符串），
 //! 并通过 `extra` 字段无损保留未消费的扩展配置，确保 C# 与 Rust 版无缝切换。
 
+use crate::i18n as tr;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -38,13 +39,13 @@ impl TileSize {
         }
     }
 
-    /// 中文显示名称
+    /// 当前语言下的显示名称
     pub fn label(self) -> &'static str {
         match self {
-            TileSize::Small => "小",
-            TileSize::Medium => "中",
-            TileSize::Wide => "宽",
-            TileSize::Large => "大",
+            TileSize::Small => tr::small(),
+            TileSize::Medium => tr::medium(),
+            TileSize::Wide => tr::wide(),
+            TileSize::Large => tr::large(),
         }
     }
 }
@@ -193,6 +194,10 @@ fn default_alignment() -> String {
 fn default_style() -> String {
     "Win11".to_string()
 }
+fn default_language() -> String {
+    "System".into()
+}
+
 fn default_theme() -> String {
     "System".to_string()
 }
@@ -231,6 +236,9 @@ pub struct Tile {
     pub kind: TileKind,
     #[serde(default)]
     pub title: String,
+    /// 只有新建且未经重命名的动态磁贴会自动翻译。旧配置不推断标题来源。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub use_default_title: bool,
     #[serde(default)]
     pub target: Option<String>,
     #[serde(default)]
@@ -267,6 +275,7 @@ impl Tile {
             id: new_tile_id(),
             kind: TileKind::App,
             title: title.into(),
+            use_default_title: false,
             target: Some(target.into()),
             arguments: None,
             working_directory: None,
@@ -282,18 +291,31 @@ impl Tile {
         }
     }
 
+    pub fn display_title(&self) -> &str {
+        if self.use_default_title {
+            Self::live_defaults(self.kind).0
+        } else {
+            &self.title
+        }
+    }
+
+    fn live_defaults(kind: TileKind) -> (&'static str, TileSize, Option<String>) {
+        match kind {
+            TileKind::Clock => (tr::clock(), TileSize::Wide, None),
+            TileKind::Calendar => (tr::calendar(), TileSize::Medium, None),
+            TileKind::System => (tr::system_monitor(), TileSize::Medium, None),
+            TileKind::Photos => (tr::photos(), TileSize::Wide, None),
+            TileKind::App => (tr::app(), TileSize::Medium, None),
+        }
+    }
+
     pub fn new_live(kind: TileKind) -> Self {
-        let (title, size, target) = match kind {
-            TileKind::Clock => ("时钟", TileSize::Wide, None),
-            TileKind::Calendar => ("日历", TileSize::Medium, None),
-            TileKind::System => ("系统监视", TileSize::Medium, None),
-            TileKind::Photos => ("照片", TileSize::Wide, None),
-            TileKind::App => ("应用", TileSize::Medium, None),
-        };
+        let (title, size, target) = Self::live_defaults(kind);
         Self {
             id: new_tile_id(),
             kind,
             title: title.to_string(),
+            use_default_title: true,
             target,
             arguments: None,
             working_directory: None,
@@ -352,6 +374,9 @@ impl TileGroup {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct AppConfig {
+    /// System 跟随 Windows 显示语言，其余取内置语言包的标识。
+    #[serde(default = "default_language")]
+    pub language: String,
     #[serde(default)]
     pub groups: Vec<TileGroup>,
     #[serde(default = "default_true")]
@@ -435,6 +460,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             groups: Vec::new(),
+            language: default_language(),
             take_over_win_key: true,
             take_over_start_button: true,
             show_tray_icon: true,
@@ -558,42 +584,42 @@ impl ConfigStore {
         let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
         let sys_dir = format!(r"{win_dir}\System32");
 
-        let mut g1 = TileGroup::new("工作效率");
+        let mut g1 = TileGroup::new(tr::productivity());
         g1.tiles.push(Tile::new_live(TileKind::Clock));
         g1.tiles.push(Tile::new_live(TileKind::Calendar));
         g1.tiles.push(Tile::new_live(TileKind::System));
         g1.tiles.push(Tile::new_app(
-            "文件资源管理器",
+            tr::explorer(),
             format!(r"{win_dir}\explorer.exe"),
             TileSize::Medium,
         ));
         g1.tiles.push(Tile::new_app(
-            "设置",
+            tr::settings(),
             r"shell:AppsFolder\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
             TileSize::Medium,
         ));
         g1.tiles.push(Tile::new_app(
-            "记事本",
+            tr::notepad(),
             r"shell:AppsFolder\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
             TileSize::Small,
         ));
         g1.tiles.push(Tile::new_app(
-            "计算器",
+            tr::calculator(),
             r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
             TileSize::Small,
         ));
         g1.tiles.push(Tile::new_app(
-            "命令提示符",
+            tr::cmd(),
             format!(r"{sys_dir}\cmd.exe"),
             TileSize::Small,
         ));
         g1.tiles.push(Tile::new_app(
-            "任务管理器",
+            tr::task_manager(),
             format!(r"{sys_dir}\Taskmgr.exe"),
             TileSize::Small,
         ));
 
-        let mut g2 = TileGroup::new("娱乐");
+        let mut g2 = TileGroup::new(tr::entertainment());
         g2.tiles.push(Tile::new_live(TileKind::Photos));
         g2.tiles.push(Tile::new_app(
             "Microsoft Edge",

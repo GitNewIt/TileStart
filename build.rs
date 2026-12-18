@@ -1,6 +1,6 @@
 //! Windows 资源编译脚本：将 `assets/app.ico` 与版本信息嵌入 `TileStart.exe`
 //!
-//! 零第三方构建依赖，自动查找系统 PATH 或 Windows SDK 中的 `rc.exe` 生成 `.res` 并链接到主二进制。
+//! 自动查找系统 PATH 或 Windows SDK 中的 `rc.exe` 生成 `.res` 并链接到主二进制。
 
 use std::env;
 use std::fs;
@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
+    compile_messages();
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/app.ico");
 
@@ -102,11 +103,7 @@ END
 
 /// 查找 `rc.exe`：优先 PATH，其次按版本号倒序扫描 Windows Kits 10 目录
 fn find_rc_exe() -> Option<PathBuf> {
-    if Command::new("rc.exe")
-        .arg("/?")
-        .output()
-        .is_ok()
-    {
+    if Command::new("rc.exe").arg("/?").output().is_ok() {
         return Some(PathBuf::from("rc.exe"));
     }
 
@@ -116,7 +113,8 @@ fn find_rc_exe() -> Option<PathBuf> {
         _ => "x64",
     };
 
-    let pf86 = env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".to_string());
+    let pf86 =
+        env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".to_string());
     let kits_bin = Path::new(&pf86).join(r"Windows Kits\10\bin");
     let entries = fs::read_dir(kits_bin).ok()?;
     let mut candidates: Vec<PathBuf> = entries
@@ -126,4 +124,53 @@ fn find_rc_exe() -> Option<PathBuf> {
         .collect();
     candidates.sort();
     candidates.pop()
+}
+
+/// 从三份 JSON 生成同名函数。静态文案借用字符串，带参数的文案交给
+/// Rust format! 检查占位符，译文可以用 {1}、{0} 调整参数顺序。
+fn compile_messages() {
+    use std::collections::BTreeMap;
+    let [en, cn, tw] = ["en", "zh-CN", "zh-TW"].map(|lang| {
+        let path = format!("locales/{lang}.json");
+        println!("cargo:rerun-if-changed={path}");
+        serde_json::from_str::<BTreeMap<String, String>>(&fs::read_to_string(path).unwrap())
+            .unwrap()
+    });
+    assert!(
+        en.keys().eq(cn.keys()) && en.keys().eq(tw.keys()),
+        "语言包词条不一致"
+    );
+    let mut code = String::new();
+    for (key, english) in en {
+        let values = [&cn[&key], &tw[&key], &english];
+        let count = english.matches('{').count();
+        let args = (0..count)
+            .map(|i| format!("p{i}: impl std::fmt::Display"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let params = (0..count)
+            .map(|i| format!("p{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let result = if count == 0 { "&'static str" } else { "String" };
+        let [simplified, traditional, fallback] = values.map(|value| {
+            assert!(
+                !value.is_empty() && value.matches('{').count() == count,
+                "无效翻译 {key}"
+            );
+            if count == 0 {
+                format!("{value:?}")
+            } else {
+                format!("format!({value:?}, {params})")
+            }
+        });
+        code.push_str(&format!(
+            "pub fn {key}({args}) -> {result} {{ match ACTIVE.load(Ordering::Relaxed) {{ CN => {simplified}, TW => {traditional}, _ => {fallback} }} }}\n"
+        ));
+    }
+    fs::write(
+        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("messages.rs"),
+        code,
+    )
+    .unwrap();
 }

@@ -2,6 +2,7 @@
 //!
 //! 全部基于原生 Win32 API（`windows-rs`），零重型外部 GUI 依赖。
 
+use crate::i18n as tr;
 use crate::config::log_error;
 use crate::win32::SystemEvent;
 use crossbeam_channel::Sender;
@@ -176,7 +177,7 @@ fn check_launch_target(target: &str) -> Result<(), String> {
     let path = Path::new(target);
     let missing = |p: &Path| p.is_absolute() && matches!(p.try_exists(), Ok(false));
     if missing(path) || shortcut_path(path).is_some_and(|p| missing(Path::new(&p))) {
-        return Err("找不到目标文件，请修改启动路径或取消固定".into());
+        return Err(tr::target_missing().into());
     }
     Ok(())
 }
@@ -210,7 +211,7 @@ mod launch_tests {
         std::fs::remove_file(lnk).unwrap();
         std::fs::remove_dir(dir).unwrap();
         assert!(before.is_ok());
-        assert!(after.unwrap_err().contains("找不到目标文件"));
+        assert!(after.unwrap_err().contains(tr::target_missing()));
         assert!(check_launch_target(exe).is_err());
         assert!(check_launch_target(lnk).is_err());
     }
@@ -310,14 +311,14 @@ fn launch_blocking(
                 return Ok(());
             }
             let reason = match code {
-                2 => "找不到指定文件或路径",
-                3 => "找不到指定目录",
-                5 => "拒绝访问（可尝试勾选管理员运行）",
-                8 => "系统内存不足",
-                27 | 31 => "没有关联的程序可打开此文件类型",
-                _ => "目标无法启动，请检查路径或参数是否正确",
+                2 => tr::file_missing(),
+                3 => tr::folder_missing(),
+                5 => tr::access_denied(),
+                8 => tr::low_memory(),
+                27 | 31 => tr::no_association(),
+                _ => tr::invalid_target(),
             };
-            return Err(format!("{reason}（错误码 {code}）"));
+            return Err(tr::error_code(&reason, &code));
         }
         Ok(())
     }
@@ -367,7 +368,7 @@ where
 {
     pick_file_async(
         title,
-        "图片文件",
+        tr::image_files(),
         "*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp",
         initial_dir,
         on_picked,
@@ -421,7 +422,7 @@ fn open_file_dialog_blocking(
                 if let Some((fname, fspec)) = filter {
                     let spec_name = to_wide(fname);
                     let spec_pat = to_wide(fspec);
-                    let all_name = to_wide("所有文件");
+                    let all_name = to_wide(tr::all_files());
                     let all_pat = to_wide("*.*");
                     let filters = [
                         COMDLG_FILTERSPEC {
@@ -751,7 +752,7 @@ fn make_nid(hwnd: HWND) -> NOTIFYICONDATAW {
         hIcon: crate::win32::window_fx::load_app_icon(true),
         ..Default::default()
     };
-    let tip = to_wide("TileStart - 单击 Win 键或托盘打开");
+    let tip = to_wide(tr::tray_tip());
     let n = tip.len().min(nid.szTip.len());
     nid.szTip[..n].copy_from_slice(&tip[..n]);
     nid
@@ -767,6 +768,8 @@ fn apply_tray_state(hwnd: HWND) {
             if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
                 rt.tray_added.store(true, Ordering::Relaxed);
             }
+        } else if want && added {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         } else if !want && added {
             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
             rt.tray_added.store(false, Ordering::Relaxed);

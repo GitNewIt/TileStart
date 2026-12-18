@@ -4,6 +4,7 @@
 //! 支持直接打字、中文拼音输入法组合（带下划线预览）、鼠标定位与拖拽选区、
 //! Backspace/Delete/Home/End/Ctrl+A/C/V/X、上下方向键切换结果、回车启动与 Esc 清空。
 
+use crate::i18n as tr;
 use crate::ui::theme::ThemePalette;
 use crate::win32::shell::is_lbutton_down;
 use gpui::{
@@ -77,7 +78,7 @@ pub enum SearchInputEvent {
 pub struct SearchInput {
     focus_handle: FocusHandle,
     content: SharedString,
-    placeholder: SharedString,
+    placeholder: fn() -> &'static str,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -101,12 +102,12 @@ impl EventEmitter<SearchInputEvent> for SearchInput {}
 
 impl SearchInput {
     pub fn new(theme: ThemePalette, blink_active: Arc<AtomicBool>, cx: &mut Context<Self>) -> Self {
-        Self::with_placeholder("在这里输入你要搜索的内容", theme, blink_active, cx)
+        Self::with_placeholder(tr::search, theme, blink_active, cx)
     }
 
     /// 创建可自定义占位符的通用单行输入框（支持中文 IME、光标闪烁、选区与剪贴板）
     pub fn with_placeholder(
-        placeholder: impl Into<SharedString>,
+        placeholder: fn() -> &'static str,
         theme: ThemePalette,
         blink_active: Arc<AtomicBool>,
         cx: &mut Context<Self>,
@@ -136,7 +137,7 @@ impl SearchInput {
         Self {
             focus_handle: cx.focus_handle(),
             content: "".into(),
-            placeholder: placeholder.into(),
+            placeholder,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -169,8 +170,8 @@ impl SearchInput {
 
     /// 更新占位提示语
     #[allow(dead_code)]
-    pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.placeholder = placeholder.into();
+    pub fn set_placeholder(&mut self, placeholder: fn() -> &'static str, cx: &mut Context<Self>) {
+        self.placeholder = placeholder;
         cx.notify();
     }
 
@@ -771,7 +772,7 @@ impl Element for SearchTextElement {
         let font_size = px(13.5);
 
         let (display_text, color) = if content.is_empty() {
-            (input.placeholder.clone(), input.placeholder_color)
+            (SharedString::from((input.placeholder)()), input.placeholder_color)
         } else {
             (content.clone(), input.fg)
         };

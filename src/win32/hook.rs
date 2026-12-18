@@ -489,11 +489,11 @@ fn build_start_button_conditions(uia: &IUIAutomation) -> Vec<IUIAutomationCondit
         {
             conds.push(c);
         }
-        if let Ok(c) = uia.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from("开始")) {
-            conds.push(c);
-        }
-        if let Ok(c) = uia.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from("Start")) {
-            conds.push(c);
+        // 任务栏名称取决于 Windows 外壳，可能与 TileStart 选择的语言不同。
+        for name in ["开始", "開始", "Start"] {
+            if let Ok(c) = uia.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(name)) {
+                conds.push(c);
+            }
         }
     }
     conds

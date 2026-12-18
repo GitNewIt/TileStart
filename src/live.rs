@@ -5,6 +5,7 @@
 //! - 照片轮播：后台递归扫描目标目录（最多 500 张，深度 4），每 8 秒为各照片磁贴错开加载缩略图
 //! - 背景图片：后台解码图片为 BGRA `Arc<RenderImage>`，供开始屏幕按 5 种填充模式叠加渲染
 
+use crate::i18n as tr;
 use crate::config::{AppConfig, TileKind};
 use crate::win32::shell::pictures_dir;
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -427,15 +428,15 @@ fn decode_image_to_render<P: AsRef<Path>>(path: P, max_width: u32) -> Option<Dec
     })
 }
 
-/// 格式化中文星期名称（对齐 C# `dddd` zh-CN）
-pub fn weekday_zh(w: chrono::Weekday) -> &'static str {
+/// 根据当前显示语言返回星期名称。
+pub fn weekday_label(w: chrono::Weekday) -> &'static str {
     match w {
-        chrono::Weekday::Mon => "星期一",
-        chrono::Weekday::Tue => "星期二",
-        chrono::Weekday::Wed => "星期三",
-        chrono::Weekday::Thu => "星期四",
-        chrono::Weekday::Fri => "星期五",
-        chrono::Weekday::Sat => "星期六",
-        chrono::Weekday::Sun => "星期日",
+        chrono::Weekday::Mon => tr::monday(),
+        chrono::Weekday::Tue => tr::tuesday(),
+        chrono::Weekday::Wed => tr::wednesday(),
+        chrono::Weekday::Thu => tr::thursday(),
+        chrono::Weekday::Fri => tr::friday(),
+        chrono::Weekday::Sat => tr::saturday(),
+        chrono::Weekday::Sun => tr::sunday(),
     }
 }
