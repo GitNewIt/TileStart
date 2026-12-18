@@ -89,11 +89,12 @@ struct TipView {
     border: gpui::Rgba,
     fg: gpui::Rgba,
     radius: f32,
+    rail_anchor: Option<Point<Pixels>>,
 }
 
 impl Render for TipView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let card = div()
             .px(px(8.0))
             .py(px(4.0))
             .rounded(px(self.radius))
@@ -103,7 +104,17 @@ impl Render for TipView {
             .shadow_md()
             .text_size(px(12.0))
             .text_color(self.fg)
-            .child(self.text.clone())
+            .child(self.text.clone());
+        if let Some(position) = self.rail_anchor {
+            anchored()
+                .anchor(Anchor::LeftCenter)
+                .position(position)
+                .snap_to_window()
+                .child(card)
+                .into_any_element()
+        } else {
+            card.into_any_element()
+        }
     }
 }
 
@@ -111,9 +122,17 @@ fn build_tooltip(
     text: impl Into<SharedString>,
     t: ThemePalette,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView {
-    let text = text.into();
+    tooltip_at(text.into(), t, || None)
+}
+
+fn tooltip_at(
+    text: SharedString,
+    t: ThemePalette,
+    anchor: impl Fn() -> Option<Point<Pixels>>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView {
     move |_window, cx| {
         cx.new(|_| TipView {
+            rail_anchor: anchor(),
             text: text.clone(),
             bg: t.menu_bg,
             border: t.menu_border,
@@ -122,6 +141,32 @@ fn build_tooltip(
         })
         .into()
     }
+}
+
+/// 保留 GPUI 的悬停延迟和离开隐藏行为，仅将提示定位到按钮右侧。
+fn rail_button(id: &'static str, label: &'static str, t: ThemePalette) -> gpui::Stateful<Div> {
+    const BUTTON_SIZE: f32 = 36.0;
+    let anchor = std::rc::Rc::new(std::cell::Cell::new(None));
+    let measured = anchor.clone();
+    div()
+        .on_children_prepainted(move |children, _, _| {
+            // 唯一子元素是居中的图标。用按钮半宽计算右边缘，避免不同字形影响间距。
+            if let Some(icon) = children.first() {
+                let offset = point(px(BUTTON_SIZE / 2.0 + 8.0), px(0.0));
+                measured.set(Some(icon.center() + offset));
+            }
+        })
+        .id(id)
+        .w(px(BUTTON_SIZE))
+        .h(px(BUTTON_SIZE))
+        .rounded(px(t.item_radius))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(t.hover_fill))
+        .tooltip_show_delay(Duration::from_millis(250))
+        .tooltip(tooltip_at(label.into(), t, move || anchor.get()))
 }
 
 /// 弹出菜单类型
@@ -271,6 +316,16 @@ enum PendingWinOp {
         blur: bool,
         tint_abgr: u32,
     },
+}
+
+/// 列表状态和目标宽度在同一次更新中改变，Win32 调整窗口则要等 GPUI 释放借用。
+/// 这期间视口仍是旧尺寸，不能用它覆盖目标宽度，否则展开列表时会临时少一列。
+fn layout_window_width(cached: f32, viewport: f32, pending: Option<&PendingWinOp>) -> f32 {
+    if viewport > 100.0 && !matches!(pending, Some(PendingWinOp::Resize { .. })) {
+        viewport
+    } else {
+        cached
+    }
 }
 
 fn exec_win_op(op: PendingWinOp) -> bool {
@@ -1033,6 +1088,21 @@ impl StartView {
         w.max(MIN_WIN_WIDTH)
     }
 
+    /// 点击按钮和打字自动展开都需要同步调整窗口，避免应用列表占用磁贴的空间。
+    fn set_app_list_collapsed(&mut self, collapsed: bool) {
+        self.cfg.app_list_collapsed = collapsed;
+        if let (Some(hwnd), Some(anchor)) = (self.hwnd, self.current_anchor) {
+            let rect = compute_window_rect(&self.cfg, anchor, self.effective_dip_width());
+            self.last_window_width = (rect.width() as f64 / anchor.monitor.scale.max(0.5)) as f32;
+            self.pending_win_op = Some(PendingWinOp::Resize {
+                hwnd,
+                rect,
+                scale: anchor.monitor.scale,
+                win11_round: self.theme.win11_round,
+            });
+        }
+    }
+
     /// 拖动边缘/四角松手时贴齐宽度并保存（对齐 C# `EndResize` + `SnapWidthToGroups`）
     fn finish_resize(&mut self, sess: ResizeSession, raw_rect: Rect32) {
         self.resize_session = None;
@@ -1194,14 +1264,24 @@ impl StartView {
                     }
                 }
             },
-            SystemEvent::LaunchFailed { target, reason } => {
-                let short = guess_title_from_target(&target);
-                self.toast = Some(ToastState {
-                    message: format!("无法启动「{short}」：{reason}"),
-                    undo_groups: None,
-                    created_at: Instant::now(),
-                    duration: Duration::from_secs(5),
-                });
+            SystemEvent::LaunchFinished { shown_at, target, result } => {
+                // 用户可能已经关闭并重新打开了菜单，旧请求不能关闭新菜单。
+                if !self.visible || shown_at != self.last_show_at {
+                    return;
+                }
+                match result {
+                    Ok(()) if !self.cfg.keep_open_after_launch => self.hide_start(),
+                    Ok(()) => {}
+                    Err(reason) => {
+                        let short = guess_title_from_target(&target);
+                        self.toast = Some(ToastState {
+                            message: format!("无法启动「{short}」：{reason}"),
+                            undo_groups: None,
+                            created_at: Instant::now(),
+                            duration: Duration::from_secs(5),
+                        });
+                    }
+                }
             }
             SystemEvent::OpenSettings
             | SystemEvent::OpenAbout
@@ -1898,15 +1978,14 @@ impl StartView {
         working_dir: Option<&str>,
         admin: bool,
     ) {
-        launch_with_options(
+        if !launch_with_options(
             target,
             args,
             working_dir,
             admin,
-            Some(self.event_tx.clone()),
-        );
-        if !self.cfg.keep_open_after_launch {
-            self.hide_start();
+            Some((self.event_tx.clone(), self.last_show_at)),
+        ) {
+            self.set_toast("无法启动，请检查启动路径后重试");
         }
     }
 
@@ -1939,6 +2018,8 @@ impl StartView {
                         tile.working_directory.as_deref(),
                         tile.run_as_admin,
                     );
+                } else {
+                    self.set_toast("未设置启动路径，请修改磁贴启动设置或取消固定");
                 }
             }
         }
@@ -2543,7 +2624,7 @@ impl StartView {
         {
             if let Some(ch) = &event.keystroke.key_char {
                 if !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
-                    self.cfg.app_list_collapsed = false;
+                    self.set_app_list_collapsed(false);
                     let handle = self.search_input.read(cx).focus_handle(cx);
                     window.focus(&handle, cx);
                     cx.notify();
@@ -2645,25 +2726,13 @@ impl StartView {
         let user_dir = user_profile_dir();
         let docs_dir = documents_dir();
         let pics_dir = pictures_dir();
-        let tip_delay = Duration::from_millis(250);
 
         let mut bottom = div().flex().flex_col().items_center().gap(px(4.0));
 
         if self.cfg.rail_user {
             let p = user_dir.clone();
             bottom = bottom.child(
-                div()
-                    .id("rail-user")
-                    .w(px(36.0))
-                    .h(px(36.0))
-                    .rounded(px(t.item_radius))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(t.hover_fill))
-                    .tooltip_show_delay(tip_delay)
-                    .tooltip(build_tooltip("用户文件夹", t))
+                rail_button("rail-user", "用户文件夹", t)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         launch(&p, None, false);
                         this.hide_start();
@@ -2675,18 +2744,7 @@ impl StartView {
         if self.cfg.rail_docs {
             let p = docs_dir.clone();
             bottom = bottom.child(
-                div()
-                    .id("rail-docs")
-                    .w(px(36.0))
-                    .h(px(36.0))
-                    .rounded(px(t.item_radius))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(t.hover_fill))
-                    .tooltip_show_delay(tip_delay)
-                    .tooltip(build_tooltip("文档", t))
+                rail_button("rail-docs", "文档", t)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         launch(&p, None, false);
                         this.hide_start();
@@ -2698,18 +2756,7 @@ impl StartView {
         if self.cfg.rail_pics {
             let p = pics_dir.clone();
             bottom = bottom.child(
-                div()
-                    .id("rail-pics")
-                    .w(px(36.0))
-                    .h(px(36.0))
-                    .rounded(px(t.item_radius))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(t.hover_fill))
-                    .tooltip_show_delay(tip_delay)
-                    .tooltip(build_tooltip("图片", t))
+                rail_button("rail-pics", "图片", t)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         launch(&p, None, false);
                         this.hide_start();
@@ -2720,18 +2767,7 @@ impl StartView {
         }
         if self.cfg.rail_settings {
             bottom = bottom.child(
-                div()
-                    .id("rail-settings")
-                    .w(px(36.0))
-                    .h(px(36.0))
-                    .rounded(px(t.item_radius))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(t.hover_fill))
-                    .tooltip_show_delay(tip_delay)
-                    .tooltip(build_tooltip("Windows 设置", t))
+                rail_button("rail-settings", "Windows 设置", t)
                     .on_click(cx.listener(|this, _, _, cx| {
                         launch("ms-settings:", None, false);
                         this.hide_start();
@@ -2742,18 +2778,7 @@ impl StartView {
         }
         // 电源按钮（始终显示）
         bottom = bottom.child(
-            div()
-                .id("rail-power")
-                .w(px(36.0))
-                .h(px(36.0))
-                .rounded(px(t.item_radius))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(move |s| s.bg(t.hover_fill))
-                .tooltip_show_delay(tip_delay)
-                .tooltip(build_tooltip("电源", t))
+            rail_button("rail-power", "电源", t)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.popup = match this.popup {
                         Some(PopupMenu::Power) => None,
@@ -2771,7 +2796,9 @@ impl StartView {
         };
 
         div()
+            // 侧栏和应用列表的宽度也用于计算磁贴区起点，不能随搜索结果变化。
             .w(px(RAIL_WIDTH))
+            .flex_shrink_0()
             .h_full()
             .bg(t.rail_bg)
             .py(px(10.0))
@@ -2780,36 +2807,10 @@ impl StartView {
             .items_center()
             .justify_between()
             .child(
-                div()
-                    .id("rail-toggle-list")
-                    .w(px(36.0))
-                    .h(px(36.0))
-                    .rounded(px(t.item_radius))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(t.hover_fill))
-                    .tooltip_show_delay(tip_delay)
-                    .tooltip(build_tooltip(toggle_tip, t))
+                rail_button("rail-toggle-list", toggle_tip, t)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.cfg.app_list_collapsed = !this.cfg.app_list_collapsed;
+                        this.set_app_list_collapsed(!this.cfg.app_list_collapsed);
                         this.save_config();
-                        if let (Some(hwnd), Some(anchor)) = (this.hwnd, this.current_anchor) {
-                            let rect = compute_window_rect(
-                                &this.cfg,
-                                anchor,
-                                this.effective_dip_width(),
-                            );
-                            this.last_window_width =
-                                (rect.width() as f64 / anchor.monitor.scale.max(0.5)) as f32;
-                            this.pending_win_op = Some(PendingWinOp::Resize {
-                                hwnd,
-                                rect,
-                                scale: anchor.monitor.scale,
-                                win11_round: this.theme.win11_round,
-                            });
-                        }
                         cx.notify();
                     }))
                     .child(fluent_icon("\u{E700}", 16.0, t.fg)),
@@ -3162,6 +3163,8 @@ impl StartView {
         div()
             .relative()
             .w(px(APP_LIST_WIDTH))
+            .flex_shrink_0()
+            .min_w(px(0.0))
             .h_full()
             .flex()
             .flex_col()
@@ -4013,6 +4016,7 @@ impl StartView {
             .id("tiles-board-wrap")
             .relative()
             .flex_1()
+            .min_w(px(0.0))
             .h_full()
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if this.board_hovered != *hovered {
@@ -6183,10 +6187,11 @@ impl Render for StartView {
             }
         }
         let size = window.viewport_size();
-        let vw: f32 = size.width.into();
-        if vw > 100.0 {
-            self.last_window_width = vw;
-        }
+        self.last_window_width = layout_window_width(
+            self.last_window_width,
+            size.width.into(),
+            self.pending_win_op.as_ref(),
+        );
         let sf = window.scale_factor();
         if (sf - self.last_scale_factor).abs() > 0.01 {
             self.last_scale_factor = sf;
@@ -6371,6 +6376,30 @@ fn guess_title_from_target(target: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_list_toggle_keeps_board_width_until_resize() {
+        let collapsed = 1100.0;
+        let expanded = collapsed + APP_LIST_WIDTH;
+        for (old, target, list_width) in [
+            (collapsed, expanded, APP_LIST_WIDTH),
+            (expanded, collapsed, 0.0),
+        ] {
+            let resize = PendingWinOp::Resize {
+                hwnd: HWND::default(),
+                rect: Rect32::new(0, 0, target as i32, 700),
+                scale: 1.0,
+                win11_round: false,
+            };
+            let mut width = target;
+            for _ in 0..3 {
+                width = layout_window_width(width, old, Some(&resize));
+                assert_eq!(width - list_width, collapsed);
+            }
+            // 操作完成后仍须服从实际窗口尺寸，例如工作区限制或用户手动缩放。
+            assert_eq!(layout_window_width(width, target - 20.0, None), target - 20.0);
+        }
+    }
 
     #[test]
     fn test_guess_title_from_target_and_env_expand() {

@@ -47,7 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DWMCOLORIZATIONCOLORCHANGED, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE,
     WM_USER, WNDCLASSW, WindowFromPoint,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{Interface, PCWSTR, w};
 
 /// 将 Rust 字符串转为以 `\0` 结尾的 UTF-16 切片
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -95,13 +95,13 @@ pub fn launch(target: &str, args: Option<&str>, admin: bool) -> bool {
     launch_with_options(target, args, None, admin, None)
 }
 
-/// 完整参数启动（支持环境变量展开、自定义工作目录、管理员提权与失败错误回传）
+/// 返回值仅表示是否提交成功，实际启动结果由后台线程回传。
 pub fn launch_with_options(
     target: &str,
     args: Option<&str>,
     working_dir: Option<&str>,
     admin: bool,
-    err_tx: Option<Sender<SystemEvent>>,
+    feedback: Option<(Sender<SystemEvent>, std::time::Instant)>,
 ) -> bool {
     let target = target.trim();
     if target.is_empty() {
@@ -117,7 +117,7 @@ pub fn launch_with_options(
         .filter(|s| !s.is_empty())
         .map(expand_env_vars);
 
-    let _ = thread::Builder::new()
+    thread::Builder::new()
         .name("ShellLauncher".to_string())
         .spawn(move || {
             unsafe {
@@ -125,25 +125,102 @@ pub fn launch_with_options(
             }
             // 开始菜单快捷方式已被删除时改用备份（涉及磁盘访问，放在后台线程判断）
             let target_owned = crate::shortcut::resolve_target(&target_owned);
-            if let Err(reason) = launch_blocking(
+            let result = launch_blocking(
                 &target_owned,
                 args_owned.as_deref(),
                 dir_owned.as_deref(),
                 admin,
-            ) {
+            );
+            if let Err(reason) = &result {
                 log_error(&format!("启动目标失败: {target_owned} ({reason})"));
-                if let Some(tx) = err_tx {
-                    let _ = tx.try_send(SystemEvent::LaunchFailed {
-                        target: target_owned,
-                        reason,
-                    });
-                }
+            }
+            if let Some((tx, shown_at)) = feedback {
+                let _ = tx.send(SystemEvent::LaunchFinished {
+                    shown_at,
+                    target: target_owned,
+                    result,
+                });
             }
             unsafe {
                 CoUninitialize();
             }
-        });
-    true
+        })
+        .is_ok()
+}
+
+/// 读取普通快捷方式保存的路径，不触发 Shell 的交互式查找或修复。
+/// 虚拟目录、应用标识等没有文件路径的目标仍交给 Shell 处理。
+fn shortcut_path(path: &Path) -> Option<String> {
+    use windows::Win32::System::Com::{IPersistFile, STGM_READ};
+    use windows::Win32::UI::Shell::{IShellLinkW, SLGP_RAWPATH, ShellLink};
+
+    if !path.extension()?.eq_ignore_ascii_case("lnk") {
+        return None;
+    }
+    let file = to_wide(path.to_str()?);
+    let mut buf = [0u16; 32768];
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        persist.Load(PCWSTR(file.as_ptr()), STGM_READ).ok()?;
+        link.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+            .ok()?;
+    }
+    let end = buf.iter().position(|&c| c == 0)?;
+    Some(expand_env_vars(&String::from_utf16(&buf[..end]).ok()?))
+}
+
+/// 备份的 .lnk 可能仍在，但原程序已卸载。此时 Shell 可能接受请求却没有启动程序。
+/// 只拒绝确定缺失的绝对路径，避免误拦 URL、系统命令和无法直接查询权限的目标。
+fn check_launch_target(target: &str) -> Result<(), String> {
+    let path = Path::new(target);
+    let missing = |p: &Path| p.is_absolute() && matches!(p.try_exists(), Ok(false));
+    if missing(path) || shortcut_path(path).is_some_and(|p| missing(Path::new(&p))) {
+        return Err("找不到目标文件，请修改启动路径或取消固定".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+    use windows::Win32::System::Com::IPersistFile;
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+    #[test]
+    fn shortcut_survives_but_program_was_removed() {
+        let dir = std::env::temp_dir().join(format!("TileStart-link-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let exe = dir.join("测试程序.exe");
+        let lnk = dir.join("测试程序.lnk");
+        let exe = exe.to_str().unwrap();
+        let lnk = lnk.to_str().unwrap();
+        std::fs::write(exe, []).unwrap();
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            link.SetPath(PCWSTR(to_wide(exe).as_ptr())).unwrap();
+            let persist: IPersistFile = link.cast().unwrap();
+            persist.Save(PCWSTR(to_wide(lnk).as_ptr()), true).unwrap();
+        }
+        let before = check_launch_target(lnk);
+        std::fs::remove_file(exe).unwrap();
+        let after = check_launch_target(lnk);
+        unsafe { CoUninitialize() };
+        std::fs::remove_file(lnk).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert!(before.is_ok());
+        assert!(after.unwrap_err().contains("找不到目标文件"));
+        assert!(check_launch_target(exe).is_err());
+        assert!(check_launch_target(lnk).is_err());
+    }
+
+    #[test]
+    fn shell_commands_and_urls_are_not_local_files() {
+        for target in ["taskmgr.exe", "ms-clock:", "https://example.org", r"shell:AppsFolder\App"] {
+            assert!(check_launch_target(target).is_ok());
+        }
+    }
 }
 
 /// 展开字符串中的 Windows `%VAR%` 环境变量（找不到对应变量时原样保留）
@@ -181,6 +258,7 @@ fn launch_blocking(
     working_dir: Option<&str>,
     admin: bool,
 ) -> Result<(), String> {
+    check_launch_target(target)?;
     unsafe {
         let verb = if admin { Some(to_wide("runas")) } else { None };
         let verb_ptr = verb

@@ -55,8 +55,12 @@ pub enum SystemEvent {
     PhotoFolderPicked { tile_id: String, folder: String },
     /// 磁贴启动设置 / 添加路径弹窗异步选择文件或目录完成
     ModalFieldPicked { field: ModalPickField, path: String },
-    /// 磁贴或应用启动失败（非用户取消 UAC）
-    LaunchFailed { target: String, reason: String },
+    /// 异步启动结果只对发起操作时的那次菜单显示有效。
+    LaunchFinished {
+        shown_at: std::time::Instant,
+        target: String,
+        result: Result<(), String>,
+    },
     /// 设置中心修改配置后的实时同步通知
     SettingsUpdated(crate::config::AppConfig),
     /// 设置中心切换「预览开始屏幕」模式
