@@ -26,7 +26,7 @@ use crate::win32::{ModalPickField, SystemEvent};
 use crate::win32::hook::{self, button_on_monitor};
 use crate::win32::monitors::{Rect32, ShowAnchor, at_cursor, compute_window_rect, from_handle, handle_from_rect, primary};
 use crate::win32::shell::{
-    cursor_pos, documents_dir, is_lbutton_down, is_point_in_own_process, launch,
+    cursor_pos, documents_dir, foreground_process_id, is_lbutton_down, is_point_in_own_process, launch,
     launch_with_options, move_to_recycle_bin, open_location, pick_file_async, pick_folder_async,
     pictures_dir, power_lock, power_restart, power_shutdown, power_sign_out, power_sleep,
     update_hotkey, update_tray_visible, user_profile_dir,
@@ -380,6 +380,16 @@ fn exec_win_op(op: PendingWinOp) -> bool {
     }
 }
 
+/// 只响应实际的前台切换。Windows 可能拒绝激活置顶窗口，不能因为打开时
+/// 仍是原应用在前台就立即收起。切换中短暂的空句柄也不能覆盖上次有效记录。
+fn switched_to_other_app(previous: &mut Option<u32>, current: Option<u32>) -> bool {
+    let Some(pid) = current else {
+        return false;
+    };
+    let old = previous.replace(pid);
+    pid != std::process::id() && old.is_some_and(|last| last != pid)
+}
+
 /// 开始屏幕核心视图实体
 pub struct StartView {
     cfg: AppConfig,
@@ -390,6 +400,7 @@ pub struct StartView {
     visible: bool,
     visible_flag: Arc<AtomicBool>,
     keep_open: bool,
+    foreground_pid: Option<u32>,
     last_show_at: Instant,
     /// 上次显示所在显示器句柄（换屏显示时需等新缩放绘制完成再显现）
     last_shown_monitor: Option<isize>,
@@ -648,6 +659,7 @@ impl StartView {
             visible: initial_show,
             visible_flag,
             keep_open: false,
+            foreground_pid: None,
             last_show_at: Instant::now(),
             last_shown_monitor: None,
             reveal_pending: None,
@@ -754,6 +766,17 @@ impl StartView {
                                 need_notify = true;
                             }
                         }
+                    }
+
+                    // 部分启动器可能截走全局鼠标事件。复用现有消息循环检测前台切换，
+                    // 在拖拽、预览和弹窗期间也更新记录，避免操作结束后补触发收起。
+                    if view.visible
+                        && !matches!(view.pending_win_op, Some(PendingWinOp::Show { .. }))
+                        && switched_to_other_app(&mut view.foreground_pid, foreground_process_id())
+                        && view.can_auto_hide()
+                    {
+                        view.hide_start();
+                        need_notify = true;
                     }
 
                     // 处理正在进行的边缘拖拽缩放（脱离 GPUI 借用后执行 SetWindowPos）
@@ -993,8 +1016,15 @@ impl StartView {
                         reveal,
                     )) => {
                         if let Some(op) = op {
+                            let showing = matches!(op, PendingWinOp::Show { .. });
                             if exec_win_op(op) {
-                                let _ = this.update(cx, |_, cx| cx.notify());
+                                let _ = this.update(cx, |view, cx| {
+                                    // 激活后立即记录前台，避免漏掉下一轮消息循环前的快速切换。
+                                    if showing {
+                                        view.foreground_pid = foreground_process_id();
+                                    }
+                                    cx.notify();
+                                });
                             }
                         }
                         if let Some(h) = reveal {
@@ -1150,6 +1180,15 @@ impl StartView {
         }
     }
 
+    fn can_auto_hide(&self) -> bool {
+        self.visible
+            && !self.keep_open
+            && self.resize_session.is_none()
+            && self.active_drag.is_none()
+            && self.scrollbar_drag.is_none()
+            && self.modal.is_none()
+    }
+
     /// 处理底层 Win32 事件与设置中心同步事件
     fn handle_system_event(&mut self, ev: SystemEvent, cx: &mut Context<Self>) {
         match ev {
@@ -1168,15 +1207,10 @@ impl StartView {
                 );
             }
             SystemEvent::GlobalMouseDown(x, y) => {
-                if !self.visible
-                    || self.keep_open
-                    || self.resize_session.is_some()
-                    || self.active_drag.is_some()
-                    || self.modal.is_some()
+                // 开始按钮由钩子单独派发，只需避开尚未完成定位的窗口。
+                if !self.can_auto_hide()
+                    || matches!(self.pending_win_op, Some(PendingWinOp::Show { .. }))
                 {
-                    return;
-                }
-                if self.last_show_at.elapsed() < Duration::from_millis(180) {
                     return;
                 }
                 // 点在本进程其他窗口（如设置中心窗口）内时不关闭开始屏幕
@@ -1205,6 +1239,12 @@ impl StartView {
                 if let Some(s) = dir.to_str() {
                     launch(s, None, false);
                 }
+            }
+            SystemEvent::AdminRestartReady(enabled) => {
+                self.cfg.run_as_admin = enabled;
+                ConfigStore::save(&self.cfg);
+                hook::stop_hooks();
+                cx.quit();
             }
             SystemEvent::TrayExit => {
                 ConfigStore::save(&self.cfg);
@@ -1403,6 +1443,7 @@ impl StartView {
         self.modal = None;
         self.current_anchor = Some(anchor);
         self.visible = true;
+        self.foreground_pid = None;
         self.hidden_since = None;
         self.idle_trimmed = false;
         self.visible_flag.store(true, Ordering::Relaxed);
@@ -6378,6 +6419,26 @@ fn guess_title_from_target(target: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreground_switch_ignores_activation_and_transient_null() {
+        let own = std::process::id();
+        let other = own + 1;
+        let mut previous = None;
+        for pid in [Some(other), Some(other), Some(own), None, Some(own), None] {
+            assert!(!switched_to_other_app(&mut previous, pid));
+        }
+        assert!(switched_to_other_app(&mut previous, Some(other)));
+        assert!(!switched_to_other_app(&mut previous, Some(other)));
+    }
+
+    #[test]
+    fn foreground_switch_works_even_if_start_was_denied_focus() {
+        let mut previous = None;
+        let other = std::process::id() + 1;
+        assert!(!switched_to_other_app(&mut previous, Some(other)));
+        assert!(switched_to_other_app(&mut previous, Some(other + 1)));
+    }
 
     #[test]
     fn app_list_toggle_keeps_board_width_until_resize() {

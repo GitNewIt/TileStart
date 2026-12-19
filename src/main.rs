@@ -64,6 +64,11 @@ fn main() {
     let open_settings = has_arg("--settings");
     let background = has_arg("--background");
 
+    // 先处理权限切换，再获取单实例锁，避免重启请求被旧进程当作普通唤醒。
+    if !win32::privilege::prepare_start(&args, background) {
+        return;
+    }
+
     let (tx, rx) = unbounded::<SystemEvent>();
 
     // 单实例保护：若已有实例在运行，通过命名管道转发 --pin / --settings 或唤醒主实例后退出

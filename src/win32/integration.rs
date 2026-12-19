@@ -420,7 +420,7 @@ pub fn set_autostart_enabled(enabled: bool) {
 }
 
 /// 获取当前 Windows 登录用户的 SID 字符串（如 `S-1-5-21-...`）
-fn current_user_sid() -> Option<String> {
+pub(super) fn current_user_sid() -> Option<String> {
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;

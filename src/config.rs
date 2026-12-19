@@ -379,6 +379,9 @@ pub struct AppConfig {
     pub language: String,
     #[serde(default)]
     pub groups: Vec<TileGroup>,
+    /// 仅在新建主实例时请求 Windows 管理员权限，不影响单块磁贴的启动设置。
+    #[serde(default)]
+    pub run_as_admin: bool,
     #[serde(default = "default_true")]
     pub take_over_win_key: bool,
     #[serde(default = "default_true")]
@@ -462,6 +465,7 @@ impl Default for AppConfig {
             groups: Vec::new(),
             language: default_language(),
             take_over_win_key: true,
+            run_as_admin: false,
             take_over_start_button: true,
             show_tray_icon: true,
             show_after_pin: false,

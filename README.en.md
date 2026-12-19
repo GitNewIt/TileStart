@@ -121,7 +121,9 @@ Both editions store data under `%APPDATA%\TileStart\`.
 
 ## Known limitation
 
-When an elevated window has focus, Windows may prevent TileStart from intercepting keyboard and mouse input. In that case, the Windows key and Start button open the system Start menu. Running TileStart as administrator allows it to receive input in that situation.
+When an elevated window has focus, Windows may block the Windows key, Start button or outside clicks from reaching TileStart. **Settings → General → Run as administrator** is off by default. Changing privileges restarts TileStart and reopens Settings. Canceling the prompt keeps the previous setting.
+
+When enabled, Windows may ask for approval each time TileStart starts, including at sign-in. Declining at startup runs that session with standard privileges. Apps launched from tiles may inherit administrator privileges.
 
 ## License
 

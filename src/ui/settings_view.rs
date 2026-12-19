@@ -738,6 +738,23 @@ impl SettingsView {
                 cx,
             ))
             .child(self.toggle_row(
+                "st-run-as-admin",
+                tr::run_as_admin(),
+                Some(tr::run_as_admin_help()),
+                self.cfg.run_as_admin,
+                |this, cx| {
+                    let enabled = !this.cfg.run_as_admin;
+                    if enabled == crate::win32::privilege::is_admin() {
+                        // 手动以管理员身份启动，或上次取消过授权，可能已经是目标权限。
+                        this.cfg.run_as_admin = enabled;
+                        this.emit_config_changed(cx);
+                    } else {
+                        crate::win32::privilege::restart(enabled, this.event_tx.clone());
+                    }
+                },
+                cx,
+            ))
+            .child(self.toggle_row(
                 "st-ctxmenu",
                 tr::context_menu(),
                 Some(tr::context_help()),

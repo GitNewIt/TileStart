@@ -6,6 +6,7 @@
 pub mod hook;
 pub mod integration;
 pub mod monitors;
+pub mod privilege;
 pub mod shell;
 pub mod window_fx;
 
@@ -47,6 +48,8 @@ pub enum SystemEvent {
     TrayOpenConfigDir,
     /// 托盘菜单「退出」
     TrayExit,
+    /// 新实例已确认权限，主视图保存最新磁贴和开关后再退出。
+    AdminRestartReady(bool),
     /// Windows 系统浅色/深色模式或主题色发生变化
     ThemeChanged,
     /// 外部资源管理器右键菜单（--pin 命名管道）发来的固定路径

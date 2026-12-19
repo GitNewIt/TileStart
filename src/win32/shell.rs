@@ -41,7 +41,7 @@ use windows::Win32::UI::Shell::{
     ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW,
     GetWindowThreadProcessId, MSG, PostMessageW, RegisterClassW, SW_SHOWNORMAL,
     TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DESTROY,
     WM_DWMCOLORIZATIONCOLORCHANGED, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE,
@@ -74,17 +74,25 @@ pub fn is_lbutton_down() -> bool {
     unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 }
 }
 
-/// 检查屏幕物理坐标 `(x, y)` 下的窗口是否属于当前进程（用于放行设置中心窗口等本进程窗口）
-pub fn is_point_in_own_process(x: i32, y: i32) -> bool {
-    unsafe {
-        let hit = WindowFromPoint(POINT { x, y });
-        if hit.0.is_null() {
-            return false;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hit, Some(&mut pid));
-        pid == std::process::id()
+fn window_process_id(hwnd: HWND) -> Option<u32> {
+    if hwnd.0.is_null() {
+        return None;
     }
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    (pid != 0).then_some(pid)
+}
+
+/// 切换窗口期间前台句柄可能暂时为空，此时无法判断用户切到了哪个应用。
+pub fn foreground_process_id() -> Option<u32> {
+    window_process_id(unsafe { GetForegroundWindow() })
+}
+
+/// 检查屏幕物理坐标下的窗口是否属于当前进程（放行设置中心等窗口）。
+pub fn is_point_in_own_process(x: i32, y: i32) -> bool {
+    window_process_id(unsafe { WindowFromPoint(POINT { x, y }) }) == Some(std::process::id())
 }
 
 /// 在后台线程异步启动程序 / 快捷方式 / 文件夹 / URL / `shell:AppsFolder\...`
@@ -591,7 +599,7 @@ pub struct SingleInstanceGuard {
     _mutex: HANDLE,
 }
 
-const MUTEX_NAME: PCWSTR = w!("TileStart.SingleInstance.Mutex");
+pub(super) const MUTEX_NAME: PCWSTR = w!("TileStart.SingleInstance.Mutex");
 
 fn report_ipc_error(error: &dyn std::fmt::Display, background: bool) {
     log_error(&format!("TileStart 实例通信失败：{error}"));
