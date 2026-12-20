@@ -123,7 +123,7 @@ Both editions store data under `%APPDATA%\TileStart\`.
 
 When an elevated window has focus, Windows may block the Windows key, Start button or outside clicks from reaching TileStart. **Settings → General → Run as administrator** is off by default. Changing privileges restarts TileStart and reopens Settings. Canceling the prompt keeps the previous setting.
 
-When enabled, Windows may ask for approval each time TileStart starts, including at sign-in. Declining at startup runs that session with standard privileges. Apps launched from tiles may inherit administrator privileges.
+If you also enable **Start at sign-in**, Windows may ask for approval once during setup or migration. Once the scheduled task is registered, Windows starts TileStart with administrator privileges at sign-in without another prompt. A manual launch may still prompt for approval. Declining runs that session with standard privileges. Apps launched from tiles may inherit administrator privileges.
 
 ## License
 

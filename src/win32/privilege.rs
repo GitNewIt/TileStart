@@ -196,6 +196,9 @@ fn start_replacement(enabled: bool) -> Result<bool, String> {
     if !wait_for(|| exists(PCWSTR(name.as_ptr()))) {
         return Err("等待新实例确认权限超时".into());
     }
+    if !enabled {
+        super::integration::restore_normal_logon()?;
+    }
     Ok(true)
 }
 

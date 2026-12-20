@@ -54,10 +54,19 @@ fn main() {
         remove_logon_task();
         return;
     }
-    // 2. 登录计划任务触发，但用户已在任务管理器禁用了启动项 → 同步删除计划任务后退出
-    if has_arg(LOGON_START_ARG) && !is_autostart_active() {
-        remove_logon_task();
+    // 管理员模式由已授权的登录任务启动。注册表入口不得再进入 runas 流程，
+    // 即使它被 Windows 比计划任务更早拉起，也不能抢占主实例。
+    if has_arg(win32::integration::TASK_ONLY_ARG) {
         return;
+    }
+    if has_arg(LOGON_START_ARG) {
+        // 任务管理器禁用时保留任务，重新启用后无需再授权。旧任务权限不匹配时
+        // 交由原注册表入口完成一次迁移，避免两个入口同时弹出 UAC。
+        if !is_autostart_active()
+            || ConfigStore::load().run_as_admin != win32::privilege::is_admin()
+        {
+            return;
+        }
     }
 
     let pin_arg = parse_pin_arg(&args);

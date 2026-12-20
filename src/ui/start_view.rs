@@ -1356,6 +1356,7 @@ impl StartView {
 
     /// 接收设置中心发来的最新配置并立即生效（保持当前分组数据不被旧快照覆盖）
     fn apply_settings_from_window(&mut self, mut new_cfg: AppConfig, cx: &mut Context<Self>) {
+        let admin_changed = self.cfg.run_as_admin != new_cfg.run_as_admin;
         let icon_reload_needed = (self.cfg.tile_cell - new_cfg.tile_cell).abs() > 0.5
             || self.cfg.tile_content_layout != new_cfg.tile_content_layout;
         // 磁贴尺寸或分组每行磁贴数变化会改变每栏宽度，窗口宽度需随之同步
@@ -1404,6 +1405,11 @@ impl StartView {
             }
         }
         self.save_config();
+
+        // 手动以管理员身份启动后直接开关设置时，不会发生进程交接，也需要更新自启任务。
+        if admin_changed {
+            crate::win32::integration::sync_logon_task_async();
+        }
 
         if self.visible {
             if let (Some(hwnd), Some(anchor)) = (self.hwnd, self.current_anchor) {

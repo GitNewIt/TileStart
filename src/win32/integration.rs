@@ -1,7 +1,6 @@
 //! Windows 系统集成：开机自启、登录计划任务、资源管理器右键菜单、命名管道 IPC
 //!
-//! 1:1 移植自 C# 版 `AutoStart`、`LogonTask`、`ShellContextMenu` 与 `App` IPC 逻辑，
-//! 全部仅操作当前用户（HKCU）与本地命名管道，无需管理员权限。
+//! 登录任务仅面向当前用户，只有用户开启管理员模式后才注册最高权限任务。
 
 use crate::i18n as tr;
 use crate::config::log_error;
@@ -10,9 +9,7 @@ use crate::win32::shell::to_wide;
 use crossbeam_channel::Sender;
 use parking_lot::Mutex;
 use std::ffi::c_void;
-use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
 use std::sync::OnceLock;
 use std::thread;
 use windows::Win32::Foundation::{CloseHandle, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE, LocalFree, HLOCAL};
@@ -36,12 +33,19 @@ use windows::Win32::System::Registry::{
     RegGetValueW, RegOpenKeyExW, RegSetValueExW, RegCloseKey,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows::core::{PCWSTR, PWSTR, w};
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
+use windows::Win32::System::TaskScheduler::{
+    ITaskFolder, ITaskService, TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN, TaskScheduler,
+};
+use windows::Win32::System::Variant::VARIANT;
+use windows::core::{BSTR, PCWSTR, PWSTR, w};
 
 pub const LOGON_START_ARG: &str = "--logon";
 pub const LOGON_REMOVE_ARG: &str = "--remove-logon-task";
+/// 高权限任务注册成功后，Run 项仅供 Windows 启动应用列表显示和禁用。
+pub const TASK_ONLY_ARG: &str = "--task-only";
 
 // ==================== 命令行参数解析与命名管道 IPC ====================
 
@@ -376,8 +380,13 @@ const STARTUP_APPROVED_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const AUTOSTART_NAME: &str = "TileStart";
 
-fn autostart_command() -> Option<String> {
-    current_exe_str().map(|exe| format!("\"{exe}\" --background"))
+fn autostart_command(exe: &str, task_only: bool) -> String {
+    let mut command = format!("\"{exe}\" --background");
+    if task_only {
+        command.push(' ');
+        command.push_str(TASK_ONLY_ARG);
+    }
+    command
 }
 
 /// 开机自动启动是否已启用（以 HKCU\Run 项为唯一开关依据）
@@ -387,7 +396,12 @@ pub fn is_autostart_enabled() -> bool {
 
 /// 启动项存在且未在任务管理器 / 系统设置中被禁用
 pub fn is_autostart_active() -> bool {
-    if !is_autostart_enabled() {
+    let Some(exe) = current_exe_str() else {
+        return false;
+    };
+    if !read_hkcu_string(RUN_KEY, Some(AUTOSTART_NAME))
+        .is_some_and(|command| owns_autostart(&exe, &command))
+    {
         return false;
     }
     if let Some(bytes) = read_hkcu_binary(STARTUP_APPROVED_KEY, AUTOSTART_NAME) {
@@ -399,19 +413,15 @@ pub fn is_autostart_active() -> bool {
 }
 
 /// 启动项是否指向当前这份可执行程序（避免开发版改写安装版的计划任务）
-pub fn is_autostart_owned_by_this_exe() -> bool {
-    let Some(cmd) = autostart_command() else {
-        return false;
-    };
-    read_hkcu_string(RUN_KEY, Some(AUTOSTART_NAME))
-        .is_some_and(|v| v.eq_ignore_ascii_case(&cmd))
+fn owns_autostart(exe: &str, command: &str) -> bool {
+    [false, true].into_iter().any(|mode| command.eq_ignore_ascii_case(&autostart_command(exe, mode)))
 }
 
 /// 开启或关闭开机自动启动，并异步同步登录计划任务
 pub fn set_autostart_enabled(enabled: bool) {
     if enabled {
-        if let Some(cmd) = autostart_command() {
-            let _ = write_hkcu_string(RUN_KEY, Some(AUTOSTART_NAME), &cmd);
+        if let Some(exe) = current_exe_str() {
+            let _ = write_hkcu_string(RUN_KEY, Some(AUTOSTART_NAME), &autostart_command(&exe, false));
         }
     } else {
         delete_hkcu_value(RUN_KEY, AUTOSTART_NAME);
@@ -459,24 +469,6 @@ fn logon_task_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-fn run_schtasks(args: &[&str]) -> (i32, String) {
-    let sys_dir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-    let exe = Path::new(&sys_dir).join("System32").join("schtasks.exe");
-    match Command::new(exe)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    {
-        Ok(out) => {
-            let code = out.status.code().unwrap_or(-1);
-            let mut txt = String::from_utf8_lossy(&out.stdout).into_owned();
-            txt.push_str(&String::from_utf8_lossy(&out.stderr));
-            (code, txt)
-        }
-        Err(e) => (-1, e.to_string()),
-    }
-}
-
 fn escape_xml(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -485,40 +477,34 @@ fn escape_xml(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// 后台异步同步登录计划任务（与 C# `LogonTask.Sync` 对齐）
-pub fn sync_logon_task_async() {
-    let _ = thread::Builder::new()
-        .name("LogonTaskSync".to_string())
-        .spawn(sync_logon_task_blocking);
+fn run_level(admin: bool) -> &'static str {
+    if admin {
+        "HighestAvailable"
+    } else {
+        "LeastPrivilege"
+    }
 }
 
-pub fn sync_logon_task_blocking() {
-    let _guard = logon_task_lock().lock();
-    let Some(sid) = current_user_sid() else {
-        return;
-    };
-    let task_name = format!("TileStart-{sid}");
-    let (code, xml) = run_schtasks(&["/Query", "/TN", &task_name, "/XML"]);
-    let exists = code == 0;
+fn task_matches(xml: &str, exe: &str, admin: bool) -> bool {
+    let xml = xml.to_ascii_lowercase();
+    let command = format!(
+        "<command>{}</command>",
+        escape_xml(exe).to_ascii_lowercase()
+    );
+    // 任务计划程序可能省略默认的 LeastPrivilege。
+    let level = format!(
+        "<runlevel>{}</runlevel>",
+        run_level(admin).to_ascii_lowercase()
+    );
+    xml.contains(&command)
+        && xml.contains("<arguments>--background --logon</arguments>")
+        && (xml.contains(&level) || (!admin && !xml.contains("<runlevel>")))
+}
 
-    if !is_autostart_active() {
-        if exists {
-            let _ = run_schtasks(&["/Delete", "/TN", &task_name, "/F"]);
-        }
-        return;
-    }
-    if !is_autostart_owned_by_this_exe() {
-        return;
-    }
-    let Some(exe) = current_exe_str() else {
-        return;
-    };
-    let escaped_exe = escape_xml(&exe);
-    if exists && xml.to_ascii_lowercase().contains(&escaped_exe.to_ascii_lowercase()) {
-        return;
-    }
-
-    let task_xml = format!(
+fn task_xml(sid: &str, exe: &str, admin: bool) -> String {
+    let level = run_level(admin);
+    let escaped_exe = escape_xml(exe);
+    format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>登录时立即启动 TileStart</Description></RegistrationInfo>
@@ -527,7 +513,7 @@ pub fn sync_logon_task_blocking() {
     <Principal id="Author">
       <UserId>{sid}</UserId>
       <LogonType>InteractiveToken</LogonType>
-      <RunLevel>LeastPrivilege</RunLevel>
+      <RunLevel>{level}</RunLevel>
     </Principal>
   </Principals>
   <Settings>
@@ -541,31 +527,113 @@ pub fn sync_logon_task_blocking() {
     <Exec><Command>{escaped_exe}</Command><Arguments>--background {LOGON_START_ARG}</Arguments></Exec>
   </Actions>
 </Task>"#
-    );
+    )
+}
 
-    let temp_file = std::env::temp_dir().join(format!("tilestart_task_{}.xml", std::process::id()));
-    // schtasks /XML 需要 UTF-16LE 带 BOM
-    let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
-    for u in task_xml.encode_utf16() {
-        utf16_bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    if std::fs::write(&temp_file, utf16_bytes).is_ok() {
-        if let Some(tf_str) = temp_file.to_str() {
-            let (c, out) = run_schtasks(&["/Create", "/TN", &task_name, "/XML", tf_str, "/F"]);
-            if c != 0 {
-                log_error(&format!("创建登录计划任务失败（{c}）：{out}"));
-            }
+/// 直接把 XML 交给系统任务计划程序，避免让高权限进程从用户临时目录重新读取任务定义。
+/// 同时兼容后台同步线程（MTA）和切换权限时已初始化 COM 的线程（STA）。
+fn with_scheduler<T>(
+    work: impl FnOnce(&ITaskFolder, &BSTR, &str) -> windows::core::Result<T>,
+) -> Result<T, String> {
+    let sid = current_user_sid().ok_or("无法读取登录用户 SID")?;
+    let name = BSTR::from(format!("TileStart-{sid}"));
+    unsafe {
+        let init = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if init.is_err() && init != windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+            return Err(init.to_string());
         }
-        let _ = std::fs::remove_file(&temp_file);
+        let result = (|| {
+            let service: ITaskService =
+                CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+            let empty = VARIANT::default();
+            service.Connect(&empty, &empty, &empty, &empty)?;
+            let root = service.GetFolder(&BSTR::from("\\"))?;
+            work(&root, &name, &sid)
+        })();
+        if init.is_ok() {
+            CoUninitialize();
+        }
+        result.map_err(|err| err.to_string())
     }
 }
 
-/// 删除登录计划任务（供 `--remove-logon-task` 或禁用时调用）
+/// 删除不存在的任务视为成功，其他错误需要保留以便排查权限问题。
+fn delete_logon_task() -> Result<(), String> {
+    with_scheduler(|root, name, _| unsafe {
+        match root.DeleteTask(name, 0) {
+            Err(e) if e.code() == windows::core::HRESULT::from_win32(2) => Ok(()),
+            other => other,
+        }
+    })
+}
+
+pub fn sync_logon_task_async() {
+    let _ = thread::Builder::new()
+        .name("LogonTaskSync".to_string())
+        .spawn(|| {
+            let _guard = logon_task_lock().lock();
+            let admin = crate::config::ConfigStore::load().run_as_admin;
+            if let Err(e) = sync_logon_task(admin) {
+                log_error(&format!("同步登录计划任务失败：{e}"));
+            }
+        });
+}
+
+/// 关闭管理员模式后普通进程未必有权限修改原来的高权限任务，必须在旧实例退出前完成。
+pub fn restore_normal_logon() -> Result<(), String> {
+    let _guard = logon_task_lock().lock();
+    if !is_autostart_enabled() {
+        return Ok(());
+    }
+    sync_logon_task(false)
+}
+
+fn sync_logon_task(admin: bool) -> Result<(), String> {
+    let exe = current_exe_str().ok_or("无法获取 TileStart 路径")?;
+    let Some(command) = read_hkcu_string(RUN_KEY, Some(AUTOSTART_NAME)) else {
+        return delete_logon_task();
+    };
+    if !owns_autostart(&exe, &command) {
+        return Ok(());
+    }
+    // 取消手动启动的 UAC 后仅本次使用普通权限，不覆盖已授权的登录任务。
+    if admin && !super::privilege::is_admin() {
+        return Ok(());
+    }
+    with_scheduler(|root, name, sid| unsafe {
+        if let Ok(task) = root.GetTask(name) {
+            if task_matches(&task.Xml()?.to_string(), &exe, admin) {
+                return Ok(());
+            }
+        }
+        let empty = VARIANT::default();
+        root.RegisterTask(
+            name,
+            &BSTR::from(task_xml(sid, &exe, admin)),
+            TASK_CREATE_OR_UPDATE.0,
+            &VARIANT::from(sid),
+            &empty,
+            TASK_LOGON_INTERACTIVE_TOKEN,
+            &empty,
+        )?;
+        Ok(())
+    })?;
+
+    // 注册成功才切换 Run 项。若同步期间用户关闭自启，不要将它重新打开。
+    let desired = autostart_command(&exe, admin);
+    if command != desired
+        && read_hkcu_string(RUN_KEY, Some(AUTOSTART_NAME)).as_ref() == Some(&command)
+        && !write_hkcu_string(RUN_KEY, Some(AUTOSTART_NAME), &desired)
+    {
+        return Err("无法更新注册表启动项".into());
+    }
+    Ok(())
+}
+
 pub fn remove_logon_task() {
     let _guard = logon_task_lock().lock();
-    if let Some(sid) = current_user_sid() {
-        let task_name = format!("TileStart-{sid}");
-        let _ = run_schtasks(&["/Delete", "/TN", &task_name, "/F"]);
+    if let Err(e) = delete_logon_task() {
+        log_error(&format!("删除登录计划任务失败：{e}"));
     }
 }
 
@@ -627,6 +695,64 @@ pub fn set_context_menu_enabled(enabled: bool) -> bool {
 #[allow(dead_code)]
 fn _keep_w_import() {
     let _ = w!("");
+}
+
+#[cfg(test)]
+mod logon_tests {
+    use super::*;
+    use windows::Win32::System::TaskScheduler::{TASK_RUNLEVEL_HIGHEST, TASK_RUNLEVEL_LUA};
+
+    #[test]
+    fn registry_marker_keeps_the_installation_owner() {
+        let exe = r"C:\Program Files\TileStart\TileStart.exe";
+        let normal = autostart_command(exe, false);
+        let marker = autostart_command(exe, true);
+        assert_eq!(normal, format!("\"{exe}\" --background"));
+        assert_eq!(marker, format!("{normal} --task-only"));
+        assert!(owns_autostart(exe, &normal));
+        assert!(owns_autostart(exe, &marker));
+        assert!(!owns_autostart(r"D:\dev\TileStart.exe", &marker));
+    }
+
+    #[test]
+    fn changing_privilege_or_arguments_replaces_an_existing_task() {
+        let exe = r"C:\App & Tools\TileStart.exe";
+        let old = task_xml("S-1-5-21-1", exe, false);
+        let high = task_xml("S-1-5-21-1", exe, true);
+        assert!(task_matches(&old, exe, false));
+        assert!(task_matches(&high, exe, true));
+        assert!(!task_matches(&old, exe, true));
+        assert!(!task_matches(&high, exe, false));
+        assert!(!task_matches(
+            &high.replace("--logon", "--settings"),
+            exe,
+            true
+        ));
+    }
+
+    #[test]
+    fn windows_accepts_both_logon_definitions_without_registering_them() {
+        // 仅创建内存对象，让 Windows 自己解析 XML。绝不写入用户的真实任务。
+        with_scheduler(|_, _, sid| unsafe {
+            let service: ITaskService =
+                CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+            let empty = VARIANT::default();
+            service.Connect(&empty, &empty, &empty, &empty)?;
+            let exe = r"C:\App & Tools\TileStart.exe";
+            for (admin, expected) in [(false, TASK_RUNLEVEL_LUA), (true, TASK_RUNLEVEL_HIGHEST)] {
+                let def = service.NewTask(0)?;
+                def.SetXmlText(&BSTR::from(task_xml(sid, exe, admin)))?;
+                let mut actual = Default::default();
+                def.Principal()?.RunLevel(&mut actual)?;
+                assert_eq!(actual, expected);
+                let mut xml = BSTR::default();
+                def.XmlText(&mut xml)?;
+                assert!(task_matches(&xml.to_string(), exe, admin));
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
 }
 
 #[cfg(test)]
