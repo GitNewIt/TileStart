@@ -12,7 +12,7 @@ use crate::config::{AppConfig, ConfigStore, Tile, TileGroup, TileKind, TileMetri
 use crate::icon::IconCache;
 use crate::layout::{
     append_tiles_after_last_row, compact_empty_rows, layout_group_tiles, layout_groups_canvas, lift_groups_after_change,
-    lift_groups_below_shrunk, normalize_group_widths,
+    lift_groups_below_shrunk, natural_column_widths, normalize_group_widths, snap_board_width,
 };
 use crate::live::{LiveTileManager, weekday_label};
 use crate::shortcut::{persist_target, resolve_target};
@@ -51,6 +51,8 @@ use windows::Win32::Foundation::HWND;
 const RAIL_WIDTH: f32 = 48.0;
 /// 左侧应用列表宽度（对齐 C# 原版 290px）
 const APP_LIST_WIDTH: f32 = 290.0;
+/// 磁贴区左右内边距合计
+const BOARD_PADDING: f32 = 32.0;
 const MIN_WIN_WIDTH: f64 = 420.0;
 const MIN_WIN_HEIGHT: f64 = 380.0;
 
@@ -1151,13 +1153,12 @@ impl StartView {
         let snapped_dip_w = if vertical_only {
             self.effective_dip_width()
         } else {
-            // 水平拖动时将右侧磁贴区贴齐到整数分组栏宽（最少 1 栏）
+            // 水平拖动时将右侧磁贴区贴齐到整栏（最少 1 栏），各栏按实际宽度计算
             let metrics = TileMetrics::from_config(&self.cfg);
-            let col_w = metrics.group_column_width(metrics.group_cells) as f64;
-            let chrome = RAIL_WIDTH as f64 + list_w + 40.0;
-            let board_w = (raw_dip_w - chrome).max(col_w);
-            let cols = (board_w / col_w).round().max(1.0);
-            (chrome + cols * col_w).clamp(MIN_WIN_WIDTH, 2200.0)
+            let chrome = RAIL_WIDTH as f64 + list_w + BOARD_PADDING as f64;
+            let board_w =
+                snap_board_width(&self.cfg.groups, metrics, (raw_dip_w - chrome) as f32) as f64;
+            (chrome + board_w).ceil().clamp(MIN_WIN_WIDTH, 2200.0)
         };
 
         self.cfg.width = if self.cfg.app_list_collapsed {
@@ -1467,6 +1468,9 @@ impl StartView {
 
         // 显示瞬间先刷一次动态磁贴数据，确保秒开不显示旧数值
         let _ = self.live.tick_second(&self.cfg);
+
+        // 旧版本可能保存了右侧留白的过大宽度，显示前收回到内容宽度；用户主动缩窄的宽度保持不变
+        self.cfg.width = self.cfg.width.min(self.required_expanded_width());
 
         if let Some(hwnd) = self.hwnd {
             let rect = compute_window_rect(&self.cfg, anchor, self.effective_dip_width());
@@ -2085,7 +2089,7 @@ impl StartView {
         } else {
             APP_LIST_WIDTH
         };
-        (self.last_window_width - RAIL_WIDTH - list_w - 32.0).max(300.0)
+        (self.last_window_width - RAIL_WIDTH - list_w - BOARD_PADDING).max(300.0)
     }
 
     /// 当前显示器工作区最多允许分配给磁贴画布的逻辑宽度（用于判断分组拖拽能否向右扩建新列）
@@ -2101,7 +2105,7 @@ impl StartView {
         };
         let max_win_dip =
             (anchor.monitor.work.width() as f32 / anchor.monitor.scale.max(0.5) as f32) - 24.0;
-        (max_win_dip - RAIL_WIDTH - list_w - 32.0).max(cur)
+        (max_win_dip - RAIL_WIDTH - list_w - BOARD_PADDING).max(cur)
     }
 
     /// 将窗口内逻辑坐标换算为磁贴画布滚动内容坐标系 `(content_x, content_y)` 与是否在画布内
@@ -2340,23 +2344,11 @@ impl StartView {
     /// 计算刚好容纳当前所有自然分组栏所需的展开态窗口宽度（DIP，含左侧栏与展开态应用列表）
     fn required_expanded_width(&self) -> f64 {
         let metrics = TileMetrics::from_config(&self.cfg);
-        let default_col_w = metrics.group_column_width(metrics.group_cells);
-        let max_col = self
-            .cfg
-            .groups
+        let needed_board: f64 = natural_column_widths(&self.cfg.groups, metrics)
             .iter()
-            .enumerate()
-            .map(|(i, g)| g.column.map(|c| c.max(0) as usize).unwrap_or(i))
-            .max()
-            .unwrap_or(0);
-        let mut col_w = vec![default_col_w; max_col + 1];
-        for (i, g) in self.cfg.groups.iter().enumerate() {
-            let c = g.column.map(|v| v.max(0) as usize).unwrap_or(i).min(max_col);
-            let w = metrics.group_column_width(g.effective_cells(metrics.group_cells));
-            col_w[c] = col_w[c].max(w);
-        }
-        let needed_board: f64 = col_w.iter().map(|&w| w as f64).sum();
-        (RAIL_WIDTH as f64 + APP_LIST_WIDTH as f64 + 32.0 + needed_board)
+            .map(|&w| w as f64)
+            .sum();
+        (RAIL_WIDTH as f64 + APP_LIST_WIDTH as f64 + BOARD_PADDING as f64 + needed_board)
             .ceil()
             .max(MIN_WIN_WIDTH)
     }

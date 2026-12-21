@@ -397,6 +397,9 @@ pub struct PlacedGroup {
     pub tile_layout: GroupTileLayout,
 }
 
+/// 磁贴区最多排布的栏数
+const MAX_COLUMNS: usize = 17;
+
 /// 整个磁贴区的多栏分组排布结果
 #[derive(Debug, Clone)]
 pub struct GroupsCanvasLayout {
@@ -505,6 +508,60 @@ pub fn append_tiles_after_last_row(
         group.tiles.push(t);
     }
 }
+
+/// 每栏的自然宽度：取栏内最宽分组的宽度，且不小于默认栏宽（分组可单独加宽，各栏宽度不一定相同）
+pub fn natural_column_widths(groups: &[TileGroup], metrics: TileMetrics) -> Vec<f32> {
+    let natural_col = |g: &TileGroup, idx: usize| g.column.map_or(idx, |c| c.max(0) as usize);
+    let count = groups
+        .iter()
+        .enumerate()
+        .map(|(i, g)| natural_col(g, i) + 1)
+        .max()
+        .unwrap_or(1);
+    let mut widths = vec![metrics.group_column_width(metrics.group_cells); count];
+    for (i, g) in groups.iter().enumerate() {
+        let slot = &mut widths[natural_col(g, i)];
+        *slot = slot.max(metrics.group_column_width(g.effective_cells(metrics.group_cells)));
+    }
+    widths
+}
+
+/// 只显示 `col_count` 栏时分组所在的栏：放不下的栏并入最后一栏，未指定栏位的分组轮流分配
+fn column_of_group(group: &TileGroup, idx: usize, col_count: usize) -> usize {
+    match group.column {
+        Some(c) => (c.max(0) as usize).min(col_count - 1),
+        None => idx % col_count,
+    }
+}
+
+/// 只显示 `col_count` 栏时各栏的实际宽度。
+/// 栏数少于自然栏数时，被并入的加宽分组会撑宽所在栏；多出的空栏使用默认栏宽。
+fn column_widths_for_count(
+    groups: &[TileGroup],
+    metrics: TileMetrics,
+    col_count: usize,
+) -> Vec<f32> {
+    let mut widths = natural_column_widths(groups, metrics);
+    widths.resize(col_count, metrics.group_column_width(metrics.group_cells));
+    for (i, g) in groups.iter().enumerate() {
+        let slot = &mut widths[column_of_group(g, i, col_count)];
+        *slot = slot.max(metrics.group_column_width(g.effective_cells(metrics.group_cells)));
+    }
+    widths
+}
+
+/// 手动缩放窗口时，将磁贴区宽度贴齐到最接近的整栏总宽。
+/// 必须逐栏累加实际宽度，不能用「默认栏宽 × 栏数」：存在加宽分组时，
+/// 后者只能停在偏窄（末栏被挤走）或偏宽（右侧留白）的位置，永远贴不到内容右缘。
+/// 最多贴齐到最右侧有分组的一栏，拉得再宽也会收回；拖动分组新建右列时窗口会自行加宽，无需预留空栏。
+pub fn snap_board_width(groups: &[TileGroup], metrics: TileMetrics, raw_width: f32) -> f32 {
+    let content_columns = natural_column_widths(groups, metrics).len().min(MAX_COLUMNS);
+    (1..=content_columns)
+        .map(|n| column_widths_for_count(groups, metrics, n).iter().sum::<f32>())
+        .min_by(|a, b| (a - raw_width).abs().total_cmp(&(b - raw_width).abs()))
+        .unwrap_or(raw_width)
+}
+
 /// 按可用宽度将所有分组分成多栏并纵向堆叠（对齐 C# `GroupsPanel`）
 pub fn layout_groups_canvas(
     groups: &[TileGroup],
@@ -516,24 +573,8 @@ pub fn layout_groups_canvas(
     let default_col_w = metrics.group_column_width(metrics.group_cells);
     let tolerance = 4.0;
 
-    // 1. 计算每个分组的自然栏宽度
-    let natural_cols = groups
-        .iter()
-        .enumerate()
-        .map(|(i, g)| g.column.map(|c| c.max(0) as usize).unwrap_or(i) + 1)
-        .max()
-        .unwrap_or(1);
-
-    let mut nat_w = vec![default_col_w; natural_cols];
-    for g in groups {
-        if let Some(gc) = g.column {
-            let gc = gc.max(0) as usize;
-            if gc < nat_w.len() {
-                let cw = metrics.group_column_width(g.effective_cells(metrics.group_cells));
-                nat_w[gc] = nat_w[gc].max(cw);
-            }
-        }
-    }
+    // 1. 计算每栏的自然宽度
+    let nat_w = natural_column_widths(groups, metrics);
 
     // 2. 根据可用宽度确定可容纳的栏数
     let mut n = 0usize;
@@ -545,30 +586,15 @@ pub fn layout_groups_canvas(
         }
         acc += cw;
         n += 1;
-        if n > 16 {
+        if n >= MAX_COLUMNS {
             break;
         }
     }
     let col_count = n.max(1);
 
     // 3. 确定每栏实际宽度和起始 X
-    let mut col_w = vec![default_col_w; col_count];
-    for (k, slot) in col_w.iter_mut().enumerate() {
-        *slot = nat_w.get(k).copied().unwrap_or(default_col_w);
-    }
-
-    let col_of = |g: &TileGroup, idx: usize| -> usize {
-        match g.column {
-            Some(c) => (c.max(0) as usize).min(col_count - 1),
-            None => idx % col_count,
-        }
-    };
-
-    for (i, g) in groups.iter().enumerate() {
-        let dc = col_of(g, i);
-        let cw = metrics.group_column_width(g.effective_cells(metrics.group_cells));
-        col_w[dc] = col_w[dc].max(cw);
-    }
+    let col_w = column_widths_for_count(groups, metrics, col_count);
+    let col_of = |g: &TileGroup, idx: usize| column_of_group(g, idx, col_count);
 
     let mut col_x = vec![0.0f32; col_count];
     for k in 1..col_count {
@@ -901,5 +927,42 @@ mod tests {
             let t = &g.tiles[pt.tile_index];
             assert_eq!((Some(pt.row as i32), Some(pt.col as i32)), (t.row, t.col), "{}", t.title);
         }
+    }
+
+    /// 末栏加宽为 4 个中磁贴时，拖动缩放应能贴齐到内容右缘，且贴齐后栏数不变
+    #[test]
+    fn test_snap_board_width_with_widened_column() {
+        let metrics = TileMetrics { cell: 36.0, gap: 4.0, group_cells: 6, show_titles: true };
+        let group = |column: i32, cells: Option<i32>| TileGroup {
+            column: Some(column),
+            row: Some(0),
+            cells,
+            ..TileGroup::new("组")
+        };
+        let normal = metrics.group_column_width(6);
+        let wide = metrics.group_column_width(8);
+        let groups = [group(0, None), group(1, None), group(2, Some(8))];
+        let content = normal * 2.0 + wide;
+
+        // 无论拉宽多少，松手后都应收回到内容右缘
+        for extra in [30.0, normal, normal * 3.0] {
+            assert_eq!(snap_board_width(&groups, metrics, content + extra), content);
+        }
+        assert_eq!(snap_board_width(&groups, metrics, content - 30.0), content);
+        // 缩到两栏时，并入第二栏的加宽分组仍须完整显示
+        assert_eq!(snap_board_width(&groups, metrics, normal * 2.0), normal + wide);
+
+        // 任意宽度贴齐后，实际排布都恰好占满磁贴区，不裁切也不留白
+        for raw in (200..2200).step_by(10) {
+            let snapped = snap_board_width(&groups, metrics, raw as f32);
+            let canvas = layout_groups_canvas(&groups, snapped, metrics, None, None);
+            assert_eq!(canvas.col_w.iter().sum::<f32>(), snapped);
+        }
+
+        // 所有栏同宽时保持原有的整栏贴齐
+        let uniform = [group(0, None), group(1, None)];
+        assert_eq!(snap_board_width(&uniform, metrics, normal * 1.4), normal);
+        assert_eq!(snap_board_width(&uniform, metrics, normal * 1.6), normal * 2.0);
+        assert_eq!(snap_board_width(&uniform, metrics, normal * 2.6), normal * 2.0);
     }
 }
