@@ -1310,8 +1310,7 @@ impl StartView {
                 self.show_start(anchor, cx);
             }
             SystemEvent::TrayRefresh => {
-                self.refresh_catalog();
-                self.set_toast(tr::refreshing());
+                self.refresh_apps();
             }
             SystemEvent::TrayOpenConfigDir => {
                 let dir = ConfigStore::dir();
@@ -1548,6 +1547,9 @@ impl StartView {
         self.inline_input
             .update(cx, |inp, _| inp.update_theme(theme));
 
+        // 快捷方式可能在隐藏期间更换了图标，后台检查并只更新有变化的
+        self.icons.refresh_changed();
+
         // 显示瞬间先刷一次动态磁贴数据，确保秒开不显示旧数值
         let _ = self.live.tick_second(&self.cfg);
 
@@ -1596,6 +1598,13 @@ impl StartView {
         if let Some(hwnd) = self.hwnd {
             self.pending_win_op = Some(PendingWinOp::Hide { hwnd });
         }
+    }
+
+    /// 用户手动刷新：重新扫描应用列表，并重新提取全部图标
+    fn refresh_apps(&mut self) {
+        self.refresh_catalog();
+        self.icons.reload_all();
+        self.set_toast(tr::refreshing());
     }
 
     fn refresh_catalog(&mut self) {
@@ -5224,8 +5233,7 @@ impl StartView {
                         Some("\u{E72C}"),
                         tr::refresh_apps().into(),
                         Box::new(|this, _, _| {
-                            this.refresh_catalog();
-                            this.set_toast(tr::refreshing());
+                            this.refresh_apps();
                         }),
                     ))
                     .child(menu_item(

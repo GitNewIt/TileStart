@@ -6,7 +6,7 @@
 //! - 将位图封装为 `Arc<gpui::RenderImage>` 并做内存缓存，供磁贴与应用列表直接零拷贝渲染
 
 use crate::shortcut::resolve_target;
-use crate::win32::shell::to_wide;
+use crate::win32::shell::{expand_env_vars, to_wide};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::thread;
+use std::time::SystemTime;
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
@@ -27,14 +28,26 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::PCWSTR;
 
+/// 图标来源文件的版本标记（修改时间与大小）；非文件目标或文件不存在时为 `None`
+type FileStamp = Option<(SystemTime, u64)>;
+
+/// 读取图标来源文件当前的版本标记（涉及磁盘访问，只在后台线程调用）
+fn file_stamp(target: &str) -> FileStamp {
+    let meta = std::fs::metadata(expand_env_vars(&resolve_target(target))).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
 /// 图标缓存管理器（双优先级队列 + 2 线程并发 STA 加载 + 同目标已有高清图标复用）
 pub struct IconCache {
     cache: Arc<RwLock<HashMap<String, Option<Arc<RenderImage>>>>>,
     /// 按路径索引最近一次成功加载的图标（不同尺寸间可直接先复用显示，消除等待闪烁）
     by_target: Arc<RwLock<HashMap<String, Arc<RenderImage>>>>,
+    /// 各路径提取图标时来源文件的版本标记，用于发现快捷方式更换了图标
+    stamps: Arc<RwLock<HashMap<String, FileStamp>>>,
     pending: Arc<RwLock<HashSet<String>>>,
     hi_tx: Sender<(String, i32)>,
     lo_tx: Sender<(String, i32)>,
+    done_tx: Sender<()>,
     done_rx: Receiver<()>,
 }
 
@@ -42,6 +55,7 @@ impl IconCache {
     pub fn new() -> Self {
         let cache = Arc::new(RwLock::new(HashMap::new()));
         let by_target = Arc::new(RwLock::new(HashMap::new()));
+        let stamps = Arc::new(RwLock::new(HashMap::new()));
         let pending = Arc::new(RwLock::new(HashSet::new()));
         let (hi_tx, hi_rx) = unbounded::<(String, i32)>();
         let (lo_tx, lo_rx) = unbounded::<(String, i32)>();
@@ -53,18 +67,23 @@ impl IconCache {
             let done_t = done_tx.clone();
             let cache_bg = Arc::clone(&cache);
             let target_bg = Arc::clone(&by_target);
+            let stamps_bg = Arc::clone(&stamps);
             let pending_bg = Arc::clone(&pending);
             let _ = thread::Builder::new()
                 .name(format!("IconLoader-{idx}"))
-                .spawn(move || worker_loop(hi_r, lo_r, done_t, cache_bg, target_bg, pending_bg));
+                .spawn(move || {
+                    worker_loop(hi_r, lo_r, done_t, cache_bg, target_bg, stamps_bg, pending_bg)
+                });
         }
 
         Self {
             cache,
             by_target,
+            stamps,
             pending,
             hi_tx,
             lo_tx,
+            done_tx,
             done_rx,
         }
     }
@@ -105,10 +124,44 @@ impl IconCache {
         self.pending.write().retain(|k| !k.ends_with("|48"));
     }
 
+    /// 在后台检查已缓存图标的来源文件，仅让有变化的重新提取（每次显示开始屏幕时调用）。
+    /// `by_target` 中的旧图标保留作占位，新图标就绪后直接替换，不会闪烁
+    pub fn refresh_changed(&self) {
+        let cache = Arc::clone(&self.cache);
+        let stamps = Arc::clone(&self.stamps);
+        let done_tx = self.done_tx.clone();
+        let _ = thread::Builder::new()
+            .name("IconRefresh".to_string())
+            .spawn(move || {
+                // 先复制一份再访问磁盘，避免长时间持锁卡住界面
+                let known = stamps.read().clone();
+                let changed: HashSet<String> = known
+                    .into_iter()
+                    .filter(|(target, old)| file_stamp(target) != *old)
+                    .map(|(target, _)| target)
+                    .collect();
+                if changed.is_empty() {
+                    return;
+                }
+                cache.write().retain(|key, _| {
+                    // 缓存键格式为 `路径|尺寸`
+                    !key.rsplit_once('|').is_some_and(|(target, _)| changed.contains(target))
+                });
+                // 触发重绘，界面会为缺少缓存的图标重新发起请求
+                let _ = done_tx.send(());
+            });
+    }
+
+    /// 重新提取全部图标（用户手动刷新应用列表时调用），期间继续显示旧图标
+    pub fn reload_all(&self) {
+        self.cache.write().clear();
+    }
+
     /// 切换磁贴大小或图标铺满布局后清理全部缓存以按新像素尺寸重新提取
     pub fn clear_all(&self) {
         self.cache.write().clear();
         self.by_target.write().clear();
+        self.stamps.write().clear();
         self.pending.write().clear();
     }
 
@@ -119,6 +172,7 @@ impl IconCache {
         self.cache.write().retain(|k, _| !k.starts_with(&prefix));
         self.pending.write().retain(|k| !k.starts_with(&prefix));
         self.by_target.write().remove(&key);
+        self.stamps.write().remove(&key);
     }
 }
 
@@ -128,6 +182,7 @@ fn worker_loop(
     done_tx: Sender<()>,
     cache: Arc<RwLock<HashMap<String, Option<Arc<RenderImage>>>>>,
     by_target: Arc<RwLock<HashMap<String, Arc<RenderImage>>>>,
+    stamps: Arc<RwLock<HashMap<String, FileStamp>>>,
     pending: Arc<RwLock<HashSet<String>>>,
 ) {
     unsafe {
@@ -151,6 +206,14 @@ fn worker_loop(
         if cache.read().contains_key(&key) {
             pending.write().remove(&key);
             continue;
+        }
+        // 必须在提取之前记录：提取途中文件又被修改时，下次检查仍能发现差异
+        let stamp = file_stamp(&path);
+        let previous = stamps.write().insert(target_key.clone(), stamp);
+        if previous.is_some_and(|old| old != stamp) {
+            // 标记由各尺寸共用，更新后就查不出其他尺寸是旧图标了，因此在这里一并清除
+            let prefix = format!("{target_key}|");
+            cache.write().retain(|k, _| !k.starts_with(&prefix));
         }
         // 缓存键仍用原路径；仅提取图标时在原快捷方式已被删除的情况下改读备份
         let img = load_icon_render_image(&resolve_target(&path), size);
@@ -495,6 +558,62 @@ unsafe fn hbitmap_to_bgra(hbmp: HBITMAP) -> Option<(Vec<u8>, i32, i32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    /// 等待图标加载为与 `old` 不同的新图标，超时返回 `None`
+    fn wait_new_icon(
+        icons: &IconCache,
+        target: &str,
+        old: Option<&Arc<RenderImage>>,
+    ) -> Option<Arc<RenderImage>> {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            if let Some(img) = icons.get_or_request(target, 32, true) {
+                if old.is_none_or(|o| !Arc::ptr_eq(o, &img)) {
+                    return Some(img);
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        None
+    }
+
+    #[test]
+    fn changed_file_reloads_icon_and_keeps_old_one_meanwhile() {
+        let path = std::env::temp_dir().join(format!("tilestart_icon_{}.png", std::process::id()));
+        let target = path.to_str().unwrap();
+        // 两张图尺寸不同，文件大小必然不同，不依赖修改时间的精度
+        RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255])).save(&path).unwrap();
+        let icons = IconCache::new();
+        let red = wait_new_icon(&icons, target, None).unwrap();
+
+        // 文件没有变化时不重新提取
+        icons.refresh_changed();
+        thread::sleep(Duration::from_millis(200));
+        assert!(Arc::ptr_eq(&red, &icons.get_or_request(target, 32, true).unwrap()));
+
+        RgbaImage::from_pixel(64, 64, image::Rgba([0, 0, 255, 255])).save(&path).unwrap();
+        icons.refresh_changed();
+        // 重新提取期间始终有图可显示，随后换成新图标
+        assert!(icons.get_or_request(target, 32, true).is_some());
+        let blue = wait_new_icon(&icons, target, Some(&red)).unwrap();
+        assert_ne!(red.as_bytes(0), blue.as_bytes(0));
+
+        // 另一尺寸先读到新文件时，原尺寸的旧图标也随之失效
+        RgbaImage::from_pixel(16, 16, image::Rgba([0, 255, 0, 255])).save(&path).unwrap();
+        let start = Instant::now();
+        while !icons.cache.read().contains_key(&format!("{}|64", target.to_ascii_lowercase())) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            icons.get_or_request(target, 64, true);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!icons.cache.read().contains_key(&format!("{}|32", target.to_ascii_lowercase())));
+
+        // 手动刷新会全部重新提取
+        icons.reload_all();
+        assert!(wait_new_icon(&icons, target, Some(&blue)).is_some());
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn test_pad_bgra_transparent_isolates_edges() {
