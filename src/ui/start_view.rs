@@ -49,12 +49,14 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 
 const RAIL_WIDTH: f32 = 48.0;
-/// 左侧应用列表宽度（对齐 C# 原版 290px）
-const APP_LIST_WIDTH: f32 = 290.0;
 /// 磁贴区左右内边距合计
 const BOARD_PADDING: f32 = 32.0;
 const MIN_WIN_WIDTH: f64 = 420.0;
 const MIN_WIN_HEIGHT: f64 = 380.0;
+/// 开始屏幕界面字体
+const UI_FONT: &str = "Microsoft YaHei UI";
+/// 应用列表项名称字号
+const APP_NAME_SIZE: f32 = 14.0;
 
 /// 经典 Win10/11 磁贴色板（与 C# 版一致）
 pub const TILE_COLOR_SWATCHES: &[(fn() -> &'static str, &str)] = &[
@@ -172,6 +174,71 @@ fn rail_button(id: &'static str, label: &'static str, t: ThemePalette) -> gpui::
         .tooltip(tooltip_at(label.into(), t, move || anchor.get()))
 }
 
+/// 应用列表中应用与文件夹共用的行容器。
+/// 子元素须依次为图标、名称，之后可带一个尾部图标；名称显示不全时，悬停会在该行右侧提示完整名称。
+fn app_list_row(
+    id: String,
+    name: SharedString,
+    show_tip: bool,
+    t: ThemePalette,
+) -> gpui::Stateful<Div> {
+    const PADDING_RIGHT: f32 = 10.0;
+    // 每次布局后记录（名称可用宽度，提示框左侧中点），供悬停时使用
+    let layout = std::rc::Rc::new(std::cell::Cell::new(None));
+    let measured = layout.clone();
+    div()
+        .on_children_prepainted(move |children, _, _| {
+            if let (Some(label), Some(last)) = (children.get(1), children.last()) {
+                let anchor = point(last.right() + px(PADDING_RIGHT + 14.0), label.center().y);
+                measured.set(Some((label.size.width, anchor)));
+            }
+        })
+        .id(SharedString::from(id))
+        .h(px(40.0))
+        .px(px(PADDING_RIGHT))
+        .rounded(px(t.item_radius))
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(t.hover_fill))
+        .when(show_tip, |el| {
+            el.tooltip_show_delay(Duration::from_millis(350))
+                .tooltip(move |window, cx| {
+                    // 提示框在界面根容器之外构建，需指定与列表相同的字体，才能量出名称的真实宽度
+                    let mut style = window.text_style();
+                    style.font_family = UI_FONT.into();
+                    let full_width = window
+                        .text_system()
+                        .layout_line(
+                            name.as_ref(),
+                            px(APP_NAME_SIZE),
+                            &[style.to_run(name.len())],
+                            None,
+                        )
+                        .width;
+                    match layout.get() {
+                        Some((available, anchor)) if full_width > available => {
+                            tooltip_at(name.clone(), t, move || Some(anchor))(window, cx)
+                        }
+                        // 名称已完整显示，不需要提示
+                        _ => cx.new(|_| gpui::Empty).into(),
+                    }
+                })
+        })
+}
+
+/// 应用列表项的名称，放不下时末尾显示省略号
+fn app_list_name(name: SharedString, t: ThemePalette) -> Div {
+    div()
+        .flex_1()
+        .min_w(px(0.0))
+        .truncate()
+        .text_size(px(APP_NAME_SIZE))
+        .text_color(t.fg)
+        .child(name)
+}
+
 /// 弹出菜单类型
 #[derive(Debug, Clone)]
 enum PopupMenu {
@@ -184,6 +251,13 @@ enum PopupMenu {
     App {
         name: String,
         target: String,
+        pos: Point<Pixels>,
+    },
+    /// 应用列表中的文件夹
+    Folder {
+        name: String,
+        /// 文件夹目录路径（无法取得时为 `None`，不提供固定与打开位置）
+        target: Option<String>,
         pos: Point<Pixels>,
     },
     Canvas {
@@ -332,10 +406,14 @@ enum PendingWinOp {
     },
 }
 
-/// 列表状态和目标宽度在同一次更新中改变，Win32 调整窗口则要等 GPUI 释放借用。
+/// 列表状态（展开收起、宽度）和目标宽度在同一次更新中改变，Win32 调整窗口则要等 GPUI 释放借用。
 /// 这期间视口仍是旧尺寸，不能用它覆盖目标宽度，否则展开列表时会临时少一列。
 fn layout_window_width(cached: f32, viewport: f32, pending: Option<&PendingWinOp>) -> f32 {
-    if viewport > 100.0 && !matches!(pending, Some(PendingWinOp::Resize { .. })) {
+    let resizing = matches!(
+        pending,
+        Some(PendingWinOp::Resize { .. } | PendingWinOp::RefreshAppearance { .. })
+    );
+    if viewport > 100.0 && !resizing {
         viewport
     } else {
         cached
@@ -515,11 +593,7 @@ impl StartView {
                     monitor: mon,
                     button: button_on_monitor(mon.handle),
                 },
-                if cfg.app_list_collapsed {
-                    (cfg.width - APP_LIST_WIDTH as f64).max(380.0)
-                } else {
-                    cfg.width.max(380.0)
-                },
+                cfg.window_width().max(380.0),
             );
             window_fx::set_corner_style(
                 h,
@@ -1130,12 +1204,7 @@ impl StartView {
 
     /// 计算当前有效窗口宽度（应用列表收起时减去列表宽）
     fn effective_dip_width(&self) -> f64 {
-        let w = if self.cfg.app_list_collapsed {
-            self.cfg.width - APP_LIST_WIDTH as f64
-        } else {
-            self.cfg.width
-        };
-        w.max(MIN_WIN_WIDTH)
+        self.cfg.window_width().max(MIN_WIN_WIDTH)
     }
 
     /// 点击按钮和打字自动展开都需要同步调整窗口，避免应用列表占用磁贴的空间。
@@ -1161,11 +1230,7 @@ impl StartView {
         let raw_dip_h = (raw_rect.height() as f64 / scale).clamp(MIN_WIN_HEIGHT, 1600.0);
 
         let vertical_only = matches!(sess.dir, ResizeDir::Top | ResizeDir::Bottom);
-        let list_w = if self.cfg.app_list_collapsed {
-            0.0
-        } else {
-            APP_LIST_WIDTH as f64
-        };
+        let list_w = self.cfg.visible_list_width();
 
         let snapped_dip_w = if vertical_only {
             self.effective_dip_width()
@@ -1178,11 +1243,8 @@ impl StartView {
             (chrome + board_w).ceil().clamp(MIN_WIN_WIDTH, 2200.0)
         };
 
-        self.cfg.width = if self.cfg.app_list_collapsed {
-            snapped_dip_w + APP_LIST_WIDTH as f64
-        } else {
-            snapped_dip_w
-        };
+        // 配置里的宽度始终按列表展开保存，列表收起时补上列表宽
+        self.cfg.width = snapped_dip_w - list_w + self.cfg.expanded_list_width();
         self.cfg.height = raw_dip_h.round();
         self.save_config();
 
@@ -1387,6 +1449,9 @@ impl StartView {
         new_cfg.width = self.cfg.width;
         new_cfg.height = self.cfg.height;
         new_cfg.app_list_collapsed = self.cfg.app_list_collapsed;
+        // 列表宽度以设置窗口的为准：先还原成旧值再修改，使窗口宽度同步增减、磁贴区宽度不变
+        let list_width = std::mem::replace(&mut new_cfg.app_list_width, self.cfg.app_list_width);
+        new_cfg.set_app_list_width(list_width);
 
         // 实时同步底层钩子、托盘图标与全局快捷键
         hook::set_enabled(new_cfg.take_over_win_key, new_cfg.take_over_start_button);
@@ -1611,6 +1676,37 @@ impl StartView {
         self.save_config();
         self.set_toast(tr::pinned_item(&name));
         id
+    }
+
+    /// 将应用列表文件夹内的全部应用固定为一个同名新分组。
+    /// 一次会新增多个磁贴，因此提示中附带撤销，方便误点后恢复
+    fn pin_folder_apps(&mut self, folder_name: &str) {
+        let mut group = TileGroup::new(folder_name);
+        if let Some(folder) = self
+            .catalog
+            .roots
+            .iter()
+            .find(|n| n.kind == AppNodeKind::Folder && n.name == folder_name)
+        {
+            group.tiles = folder
+                .children
+                .iter()
+                .filter_map(|app| {
+                    let target = persist_target(app.target.clone()?);
+                    Some(Tile::new_app(app.name.clone(), target, TileSize::Medium))
+                })
+                .collect();
+        }
+        // 菜单打开期间应用列表可能已刷新，文件夹不存在时不创建空分组
+        let Some(first) = group.tiles.first() else {
+            return;
+        };
+        self.highlight_tile_id = Some((first.id.clone(), Instant::now()));
+        let count = group.tiles.len();
+        let snapshot = self.cfg.groups.clone();
+        self.cfg.groups.push(group);
+        self.save_config();
+        self.set_undo_toast(tr::pinned_count(&count), snapshot);
     }
 
     /// 从资源管理器右键菜单（`--pin`）或外部拖放固定路径
@@ -2101,11 +2197,7 @@ impl StartView {
 
     /// 磁贴画布当前可用宽度（逻辑像素）
     fn board_avail_width(&self) -> f32 {
-        let list_w = if self.cfg.app_list_collapsed {
-            0.0
-        } else {
-            APP_LIST_WIDTH
-        };
+        let list_w = self.cfg.visible_list_width() as f32;
         (self.last_window_width - RAIL_WIDTH - list_w - BOARD_PADDING).max(300.0)
     }
 
@@ -2115,11 +2207,7 @@ impl StartView {
         let Some(anchor) = self.current_anchor else {
             return cur;
         };
-        let list_w = if self.cfg.app_list_collapsed {
-            0.0
-        } else {
-            APP_LIST_WIDTH
-        };
+        let list_w = self.cfg.visible_list_width() as f32;
         let max_win_dip =
             (anchor.monitor.work.width() as f32 / anchor.monitor.scale.max(0.5) as f32) - 24.0;
         (max_win_dip - RAIL_WIDTH - list_w - BOARD_PADDING).max(cur)
@@ -2140,11 +2228,7 @@ impl StartView {
                 bounds.size.height.into(),
             )
         } else {
-            let list_w = if self.cfg.app_list_collapsed {
-                0.0
-            } else {
-                APP_LIST_WIDTH
-            };
+            let list_w = self.cfg.visible_list_width() as f32;
             (
                 RAIL_WIDTH + list_w + 1.0,
                 1.0,
@@ -2385,7 +2469,7 @@ impl StartView {
             .iter()
             .map(|&w| w as f64)
             .sum();
-        (RAIL_WIDTH as f64 + APP_LIST_WIDTH as f64 + BOARD_PADDING as f64 + needed_board)
+        (RAIL_WIDTH as f64 + self.cfg.expanded_list_width() + BOARD_PADDING as f64 + needed_board)
             .ceil()
             .max(MIN_WIN_WIDTH)
     }
@@ -2396,11 +2480,7 @@ impl StartView {
             self.cfg.width = new_expanded_w.max(MIN_WIN_WIDTH);
             return;
         };
-        let list_extra = if self.cfg.app_list_collapsed {
-            APP_LIST_WIDTH as f64
-        } else {
-            0.0
-        };
+        let list_extra = self.cfg.expanded_list_width() - self.cfg.visible_list_width();
         let max_screen_dip =
             (anchor.monitor.work.width() as f64 / anchor.monitor.scale.max(0.5)) - 24.0;
         let clamped_expanded = new_expanded_w.clamp(MIN_WIN_WIDTH, max_screen_dip + list_extra);
@@ -2973,6 +3053,8 @@ impl StartView {
             .pb(px(12.0))
             .gap(px(2.0));
 
+        // 拖拽应用时不弹出名称提示，避免遮挡磁贴区
+        let show_name_tip = self.active_drag.is_none();
         for (idx, row) in rows.into_iter().enumerate() {
             match row {
                 ListRow::Header(letter) => {
@@ -3005,6 +3087,9 @@ impl StartView {
                     expanded,
                 } => {
                     let fname = name.clone();
+                    let menu_name = name.clone();
+                    let menu_target = target.clone();
+                    let name = SharedString::from(name);
                     let list_icon_px =
                         (26.0 * self.last_scale_factor.clamp(1.0, 4.0)).round().clamp(24.0, 128.0)
                             as i32;
@@ -3035,32 +3120,27 @@ impl StartView {
                     };
 
                     list_content = list_content.child(
-                        div()
-                            .id(SharedString::from(format!("folder-{idx}")))
-                            .h(px(40.0))
-                            .px(px(10.0))
-                            .rounded(px(t.item_radius))
-                            .flex()
-                            .items_center()
-                            .gap(px(12.0))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(t.hover_fill))
+                        app_list_row(format!("folder-{idx}"), name.clone(), show_name_tip, t)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if !this.expanded_folders.remove(&fname) {
                                     this.expanded_folders.insert(fname.clone());
                                 }
                                 cx.notify();
                             }))
-                            .child(folder_icon_el)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_size(px(14.0))
-                                    .text_color(t.fg)
-                                    .child(name),
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    this.popup = Some(PopupMenu::Folder {
+                                        name: menu_name.clone(),
+                                        target: menu_target.clone(),
+                                        pos: ev.position,
+                                    });
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
                             )
+                            .child(folder_icon_el)
+                            .child(app_list_name(name, t))
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -3087,6 +3167,7 @@ impl StartView {
                     let drag_target = target.clone();
                     let menu_name = name.clone();
                     let menu_target = target.clone();
+                    let name = SharedString::from(name);
 
                     let icon_el: AnyElement = if let Some(ri) = icon_img {
                         div()
@@ -3113,22 +3194,13 @@ impl StartView {
                     };
 
                     list_content = list_content.child(
-                        div()
-                            .id(SharedString::from(format!("app-{idx}")))
-                            .h(px(40.0))
-                            .pl(px(if indented { 28.0 } else { 10.0 }))
-                            .pr(px(10.0))
-                            .rounded(px(t.item_radius))
+                        app_list_row(format!("app-{idx}"), name.clone(), show_name_tip, t)
+                            .when(indented, |el| el.pl(px(28.0)))
                             .bg(if is_selected {
                                 t.selected_fill
                             } else {
                                 rgba(0x00000000)
                             })
-                            .flex()
-                            .items_center()
-                            .gap(px(12.0))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(t.hover_fill))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -3156,15 +3228,7 @@ impl StartView {
                                 }),
                             )
                             .child(icon_el)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_size(px(14.0))
-                                    .text_color(t.fg)
-                                    .child(name),
-                            )
+                            .child(app_list_name(name, t))
                             .when(pinned, |el| {
                                 el.child(
                                     div()
@@ -3249,7 +3313,7 @@ impl StartView {
 
         div()
             .relative()
-            .w(px(APP_LIST_WIDTH))
+            .w(px(self.cfg.expanded_list_width() as f32))
             .flex_shrink_0()
             .min_w(px(0.0))
             .h_full()
@@ -4993,6 +5057,50 @@ impl StartView {
                 pos
             }
 
+            PopupMenu::Folder { name, target, pos } => {
+                let n_all = name.clone();
+                // 目录已被卸载程序删除时，不提供固定与打开位置
+                let target = target.filter(|p| Path::new(p).exists());
+
+                if let Some(t_pin) = target.clone() {
+                    card = card.child(if self.is_target_pinned(&t_pin) {
+                        menu_item(
+                            "folder-unpin".into(),
+                            Some("\u{E77A}"),
+                            tr::unpin_start().into(),
+                            Box::new(move |this, _, _| this.unpin_by_target(&t_pin)),
+                        )
+                    } else {
+                        menu_item(
+                            "folder-pin".into(),
+                            Some("\u{E840}"),
+                            tr::pin_start().into(),
+                            Box::new(move |this, _, _| {
+                                this.pin_app(name.clone(), t_pin.clone(), None);
+                            }),
+                        )
+                    });
+                }
+                card = card.child(menu_item(
+                    "folder-pin-all".into(),
+                    Some("\u{F0E2}"),
+                    tr::pin_folder_apps().into(),
+                    Box::new(move |this, _, _| this.pin_folder_apps(&n_all)),
+                ));
+                if let Some(t_loc) = target {
+                    card = card.child(menu_item(
+                        "folder-loc".into(),
+                        Some("\u{E838}"),
+                        tr::location().into(),
+                        Box::new(move |this, _, _| {
+                            open_location(&t_loc);
+                            this.hide_start();
+                        }),
+                    ));
+                }
+                pos
+            }
+
             PopupMenu::Canvas { pos } => {
                 // 添加动态磁贴紧凑四连按钮
                 let live_row = div()
@@ -6359,7 +6467,7 @@ impl Render for StartView {
             .bg(t.window_bg)
             .border_1()
             .border_color(t.window_border)
-            .font_family("Microsoft YaHei UI")
+            .font_family(UI_FONT)
             .text_color(t.fg)
             // 底层背景图片层（铺在内容下方）
             .when_some(self.render_background_image(), |el, bg_img| el.child(bg_img))
@@ -6492,9 +6600,10 @@ mod tests {
     #[test]
     fn app_list_toggle_keeps_board_width_until_resize() {
         let collapsed = 1100.0;
-        let expanded = collapsed + APP_LIST_WIDTH;
+        let list = AppConfig::DEFAULT_APP_LIST_WIDTH as f32;
+        let expanded = collapsed + list;
         for (old, target, list_width) in [
-            (collapsed, expanded, APP_LIST_WIDTH),
+            (collapsed, expanded, list),
             (expanded, collapsed, 0.0),
         ] {
             let resize = PendingWinOp::Resize {

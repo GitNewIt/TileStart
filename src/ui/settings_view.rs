@@ -940,6 +940,22 @@ impl SettingsView {
                 },
                 cx,
             ))
+            .child(self.slider_row(
+                "st-app-list-width",
+                tr::app_list_width(),
+                Some(tr::app_list_width_help()),
+                self.cfg.expanded_list_width(),
+                AppConfig::MIN_APP_LIST_WIDTH,
+                AppConfig::MAX_APP_LIST_WIDTH,
+                10.0,
+                " px",
+                |this, val, cx| {
+                    // 窗口宽度由主视图在接收配置时同步增减
+                    this.cfg.app_list_width = val;
+                    this.emit_config_changed(cx);
+                },
+                cx,
+            ))
     }
 
     fn render_appearance_tab(&self, cx: &mut Context<Self>) -> Div {

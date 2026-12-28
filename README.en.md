@@ -44,7 +44,7 @@ By default, TileStart follows the Windows display language and falls back to Eng
 - Press **Win** or **Ctrl+Alt+Z** to toggle TileStart. You can also click the tray icon to open it. Windows shortcuts such as **Win+E** and **Win+D** keep working.
 - Start typing to search. Press **Enter** to launch the first result. For Chinese names, you can search by pinyin initials, for example `wx` for 微信 (WeChat).
 - **All apps** groups apps by letter, includes expandable Start menu folders and lists Microsoft Store apps. Click a letter heading to jump to another letter.
-- Right-click an app to pin or unpin it, run it as administrator or open its file location. **Delete shortcut** moves the Start menu shortcut to the Recycle Bin and leaves the app installed. This option is unavailable for Store apps.
+- Right-click an app to pin or unpin it, run it as administrator or open its file location. **Delete shortcut** moves the Start menu shortcut to the Recycle Bin and leaves the app installed. This option is unavailable for Store apps. Right-click a folder to pin or unpin it, pin all its apps as a new group or open its file location.
 - The sidebar provides shortcuts to your user folder, Documents, Pictures, Windows Settings and power options including lock, sleep, sign out, restart and shut down.
 
 ### Organize tiles
@@ -62,7 +62,7 @@ Right-click the tray icon and choose **Settings…**, open **TileStart settings�
 | Tab | Options |
 | --- | --- |
 | General | Choose the display language, start at sign-in, show the tray icon, add **Pin to TileStart** to File Explorer and choose whether to show newly pinned tiles. Configure the Windows key, Start button and global shortcut independently. TileStart warns you if the shortcut is unavailable. |
-| Position | Align Start with the taskbar or Start button, or place it on the left, in the center or on the right. Adjust the gap from the taskbar and choose the monitor for keyboard shortcuts. |
+| Position | Align Start with the taskbar or Start button, or place it on the left, in the center or on the right. Adjust the gap from the taskbar and the app list width, and choose the monitor for keyboard shortcuts. |
 | Appearance | Choose rounded or square corners, system, light or dark colors, acrylic blur, background color, image and opacity. Customize the sidebar, tile size, default color, titles and icon layout. Use **Preview** to see changes. |
 | About | View the version, open the source repository and manage updates. |
 

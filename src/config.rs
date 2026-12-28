@@ -185,6 +185,9 @@ fn default_hotkey() -> String {
 fn default_width() -> f64 {
     1060.0
 }
+fn default_app_list_width() -> f64 {
+    AppConfig::DEFAULT_APP_LIST_WIDTH
+}
 fn default_height() -> f64 {
     700.0
 }
@@ -415,6 +418,9 @@ pub struct AppConfig {
     pub rail_settings: bool,
     #[serde(default)]
     pub app_list_collapsed: bool,
+    /// 左侧应用列表展开时的宽度（DIP）；读取时请用 `expanded_list_width` / `visible_list_width`
+    #[serde(default = "default_app_list_width")]
+    pub app_list_width: f64,
     #[serde(default = "default_height")]
     pub height: f64,
     #[serde(default = "default_alignment")]
@@ -480,6 +486,7 @@ impl Default for AppConfig {
             rail_pics: true,
             rail_settings: true,
             app_list_collapsed: false,
+            app_list_width: default_app_list_width(),
             height: default_height(),
             alignment: default_alignment(),
             margin: 0.0,
@@ -500,6 +507,40 @@ impl Default for AppConfig {
             tile_color: None,
             extra: serde_json::Map::new(),
         }
+    }
+}
+
+impl AppConfig {
+    /// 应用列表默认宽度（对齐 C# 原版 290px）
+    pub const DEFAULT_APP_LIST_WIDTH: f64 = 290.0;
+    pub const MIN_APP_LIST_WIDTH: f64 = 200.0;
+    pub const MAX_APP_LIST_WIDTH: f64 = 480.0;
+
+    /// 应用列表展开时的宽度，限制在允许范围内（防止手动改坏配置文件）
+    pub fn expanded_list_width(&self) -> f64 {
+        self.app_list_width
+            .clamp(Self::MIN_APP_LIST_WIDTH, Self::MAX_APP_LIST_WIDTH)
+    }
+
+    /// 应用列表当前实际占用的宽度，收起时为 0
+    pub fn visible_list_width(&self) -> f64 {
+        if self.app_list_collapsed {
+            0.0
+        } else {
+            self.expanded_list_width()
+        }
+    }
+
+    /// 当前窗口宽度：`width` 始终按列表展开保存，列表收起时减去列表宽
+    pub fn window_width(&self) -> f64 {
+        self.width - self.expanded_list_width() + self.visible_list_width()
+    }
+
+    /// 修改应用列表宽度，并让窗口同步变宽或变窄，保持磁贴区宽度不变
+    pub fn set_app_list_width(&mut self, width: f64) {
+        let old = self.expanded_list_width();
+        self.app_list_width = width;
+        self.width += self.expanded_list_width() - old;
     }
 }
 
@@ -653,5 +694,34 @@ pub fn log_error(msg: &str) {
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(log_path) {
         use std::io::Write;
         let _ = f.write_all(line.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod app_list_width_tests {
+    use super::AppConfig;
+
+    #[test]
+    fn changing_list_width_keeps_board_width() {
+        for collapsed in [false, true] {
+            let mut cfg = AppConfig {
+                app_list_collapsed: collapsed,
+                ..AppConfig::default()
+            };
+            let board = cfg.window_width() - cfg.visible_list_width();
+            // 超出范围的值按上下限生效，来回调整后磁贴区宽度始终不变
+            for (width, expected) in [(400.0, 400.0), (9999.0, 480.0), (0.0, 200.0), (290.0, 290.0)] {
+                cfg.set_app_list_width(width);
+                assert_eq!(cfg.expanded_list_width(), expected);
+                assert_eq!(cfg.window_width() - cfg.visible_list_width(), board);
+            }
+            assert_eq!(cfg.width, AppConfig::default().width);
+        }
+    }
+
+    #[test]
+    fn old_config_uses_default_list_width() {
+        let cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.expanded_list_width(), AppConfig::DEFAULT_APP_LIST_WIDTH);
     }
 }
