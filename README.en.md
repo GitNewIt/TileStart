@@ -93,7 +93,7 @@ To build the installer, install [Inno Setup 6](https://jrsoftware.org/isinfo.php
 .\build.ps1 -SkipInstaller   # Portable ZIP only
 ```
 
-For in-app updates, tag the GitHub release `vx.y.z` and upload the generated `TileStart-x.y.z-win-x64-setup.exe` without renaming it. The updater skips drafts and prereleases.
+For in-app updates, tag the GitHub release `vx.y.z` and upload the generated `TileStart-x.y.z-win-x64-setup.exe` and `latest.json` without renaming them. The updater reads `latest.json` first and falls back to the rate-limited GitHub API if it is missing. The updater skips drafts and prereleases.
 
 ## Project layout
 

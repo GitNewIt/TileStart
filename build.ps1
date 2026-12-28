@@ -63,5 +63,23 @@ if (-not $SkipInstaller) {
     & $iscc "/DAppVersion=$Version" "/DSourceDir=$publish" "/DOutputDir=$dist" `
         (Join-Path $root 'installer\TileStart.iss')
     if ($LASTEXITCODE -ne 0) { throw 'ISCC 编译失败' }
-    Write-Host "==> 安装包: $dist\TileStart-$Version-win-x64-setup.exe" -ForegroundColor Green
+    $setup = Get-Item (Join-Path $dist "TileStart-$Version-win-x64-setup.exe")
+    Write-Host "==> 安装包: $($setup.FullName)" -ForegroundColor Green
+
+    # 更新信息文件：程序检查更新时优先读取，字段与 GitHub API 的发布信息一致，发布时必须一并上传
+    $manifest = [ordered]@{
+        tag_name = "v$Version"
+        assets   = @(
+            [ordered]@{
+                name                 = $setup.Name
+                browser_download_url = "https://github.com/GitNewIt/TileStart/releases/download/v$Version/$($setup.Name)"
+                size                 = $setup.Length
+                digest               = 'sha256:' + (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+        )
+    }
+    $latest = Join-Path $dist 'latest.json'
+    # WriteAllText 默认写入不带 BOM 的 UTF-8，带 BOM 会导致程序解析失败
+    [IO.File]::WriteAllText($latest, ($manifest | ConvertTo-Json -Depth 4))
+    Write-Host "==> 更新信息: $latest" -ForegroundColor Green
 }

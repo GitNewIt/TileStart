@@ -36,6 +36,7 @@
   "request_init": "无法创建 HTTP 请求",
   "request_failed": "网络请求失败：{0}",
   "http_error": "服务器返回错误（HTTP {0}）",
+  "rate_limited": "GitHub 请求过于频繁，请在 {0} 后重试",
   "missing_url": "缺少安装包地址",
   "missing_hash": "缺少 SHA-256 校验值",
   "download_dir": "无法创建下载目录: {0}",

@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
-    WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_CONTENT_LENGTH,
+    WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CUSTOM,
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
     WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
@@ -37,6 +37,11 @@ use windows::core::{PCWSTR, PWSTR, w};
 
 pub const REPO_URL: &str = "https://github.com/GitNewIt/TileStart";
 pub const RELEASES_URL: &str = "https://github.com/GitNewIt/TileStart/releases";
+/// 随每个版本发布的更新信息文件（由 `build.ps1` 生成），字段与 GitHub API 的发布信息一致。
+/// 走普通下载地址，不受 GitHub API 每个 IP 每小时 60 次的限制
+const LATEST_MANIFEST: &str =
+    "https://github.com/GitNewIt/TileStart/releases/latest/download/latest.json";
+/// 更新信息文件缺失或无法读取时的后备接口
 const LATEST_API: &str = "https://api.github.com/repos/GitNewIt/TileStart/releases/latest";
 const DOWNLOAD_PREFIX: &str = "https://github.com/GitNewIt/TileStart/releases/download/";
 const SETUP_SUFFIX: &str = "-win-x64-setup.exe";
@@ -373,8 +378,19 @@ fn crack_url(url: &str) -> Result<ParsedUrl, String> {
     })
 }
 
+/// 查询最新版本：优先读取更新信息文件，不可用时再请求 GitHub API
 fn fetch_latest_release() -> Result<UpdateInfo, String> {
-    let body = winhttp_get_bytes(LATEST_API, Some("Accept: application/vnd.github+json\r\n"))?;
+    match fetch_release(LATEST_MANIFEST, None) {
+        // 缺少安装包地址或校验值就无法一键更新，此时同样改用 API
+        Ok(info) if info.setup_url.is_some() && info.sha256.is_some() => return Ok(info),
+        Ok(_) => log_error("更新信息文件不完整，改用 GitHub API"),
+        Err(err) => log_error(&format!("读取更新信息文件失败，改用 GitHub API: {err}")),
+    }
+    fetch_release(LATEST_API, Some("Accept: application/vnd.github+json\r\n"))
+}
+
+fn fetch_release(url: &str, extra_headers: Option<&str>) -> Result<UpdateInfo, String> {
+    let body = winhttp_get_bytes(url, extra_headers)?;
     let json_text = String::from_utf8(body).map_err(|_| tr::invalid_encoding().to_string())?;
     parse_release_json(&json_text)
 }
@@ -428,6 +444,48 @@ fn parse_release_json(json: &str) -> Result<UpdateInfo, String> {
         sha256,
         size,
     })
+}
+
+/// 读取数值型响应头，不存在时返回 `None`
+unsafe fn query_number_header(req: *mut c_void, name: PCWSTR) -> Option<u32> {
+    let mut value: u32 = 0;
+    let mut len = std::mem::size_of::<u32>() as u32;
+    unsafe {
+        WinHttpQueryHeaders(
+            req,
+            WINHTTP_QUERY_CUSTOM | WINHTTP_QUERY_FLAG_NUMBER,
+            name,
+            Some(&mut value as *mut u32 as *mut c_void),
+            &mut len,
+            std::ptr::null_mut(),
+        )
+        .ok()?;
+    }
+    Some(value)
+}
+
+/// GitHub API 次数用完时返回恢复时间（Unix 秒），其他错误返回 `None`
+unsafe fn rate_limit_reset(req: *mut c_void, status: u32) -> Option<u32> {
+    unsafe {
+        if !matches!(status, 403 | 429)
+            || query_number_header(req, w!("X-RateLimit-Remaining")) != Some(0)
+        {
+            return None;
+        }
+        query_number_header(req, w!("X-RateLimit-Reset"))
+    }
+}
+
+/// 请求失败时显示给用户的说明；限流时给出本地时间的恢复时刻
+fn http_error_message(status: u32, reset: Option<u32>) -> String {
+    match reset.and_then(|secs| chrono::DateTime::from_timestamp(secs as i64, 0)) {
+        // 恢复时刻带秒，向后取整到分钟，避免用户按提示时间重试时仍未恢复
+        Some(at) => {
+            let at = at + chrono::Duration::seconds(59);
+            tr::rate_limited(&at.with_timezone(&chrono::Local).format("%H:%M"))
+        }
+        None => tr::http_error(&status),
+    }
 }
 
 fn winhttp_get_bytes(url: &str, extra_headers: Option<&str>) -> Result<Vec<u8>, String> {
@@ -505,10 +563,11 @@ fn winhttp_get_bytes(url: &str, extra_headers: Option<&str>) -> Result<Vec<u8>, 
             std::ptr::null_mut(),
         );
         if status >= 400 {
+            let reset = rate_limit_reset(req, status);
             let _ = WinHttpCloseHandle(req);
             let _ = WinHttpCloseHandle(conn);
             let _ = WinHttpCloseHandle(session);
-            return Err(tr::http_error(&status));
+            return Err(http_error_message(status, reset));
         }
 
         let mut out = Vec::new();
@@ -793,6 +852,48 @@ mod tests {
         assert_eq!(parse_version("v1.3.2"), Some((1, 3, 2)));
         assert_eq!(parse_version("1.4"), Some((1, 4, 0)));
         assert!(parse_version("v1.4.0") > parse_version("1.3.2"));
+    }
+
+    #[test]
+    fn manifest_provides_everything_needed_to_install() {
+        // 与 build.ps1 生成的内容保持一致
+        let info = parse_release_json(
+            r#"{"tag_name":"v9.8.7","assets":[{"name":"TileStart-9.8.7-win-x64-setup.exe",
+            "browser_download_url":"https://github.com/GitNewIt/TileStart/releases/download/v9.8.7/TileStart-9.8.7-win-x64-setup.exe",
+            "size":123,"digest":"sha256:abc"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(info.version, (9, 8, 7));
+        assert!(info.setup_url.unwrap().ends_with("/v9.8.7/TileStart-9.8.7-win-x64-setup.exe"));
+        assert_eq!(info.sha256.as_deref(), Some("abc"));
+        assert_eq!(info.size, 123);
+    }
+
+    #[test]
+    fn rate_limit_message_rounds_reset_time_up() {
+        let time = |secs: i64| {
+            let at = chrono::DateTime::from_timestamp(secs, 0).unwrap();
+            at.with_timezone(&chrono::Local).format("%H:%M").to_string()
+        };
+        // 12:00:41 恢复时提示 12:01，整分恢复时不多加一分钟
+        assert!(http_error_message(403, Some(1_700_006_441)).contains(&time(1_700_006_460)));
+        assert!(http_error_message(403, Some(1_700_006_460)).contains(&time(1_700_006_460)));
+        assert!(http_error_message(403, None).contains("403"));
+    }
+
+    /// 访问真实的 GitHub，需手动运行：`cargo test online -- --ignored --nocapture`
+    #[test]
+    #[ignore = "需要联网"]
+    fn online_latest_release_is_installable() {
+        let manifest = fetch_release(LATEST_MANIFEST, None);
+        println!("更新信息文件: {manifest:?}");
+        let info = fetch_latest_release().unwrap();
+        println!("最终结果: {info:?}");
+        assert!(info.sha256.is_some());
+        // 用同类地址下载安装包，确认能跟随 latest/download 的多次跳转
+        let name = info.setup_url.unwrap().rsplit('/').next().unwrap().to_string();
+        let url = format!("{RELEASES_URL}/latest/download/{name}");
+        assert_eq!(winhttp_get_bytes(&url, None).unwrap().len() as u64, info.size);
     }
 
     #[test]

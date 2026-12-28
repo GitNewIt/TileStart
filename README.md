@@ -69,7 +69,7 @@ cargo build --release
 .\build.ps1 -SkipInstaller   # 只生成便携版
 ```
 
-发布到 GitHub Releases 时，为了让程序内更新能识别：标签用 `vx.y.z`，并上传 `build.ps1` 生成的 `TileStart-x.y.z-win-x64-setup.exe`（不要改名）。预发布版本和草稿不会推送给用户。
+发布到 GitHub Releases 时，为了让程序内更新能识别：标签用 `vx.y.z`，并上传 `build.ps1` 生成的 `TileStart-x.y.z-win-x64-setup.exe` 和 `latest.json`（都不要改名）。程序优先读取 `latest.json`，缺失时改用有请求次数限制的 GitHub API。预发布版本和草稿不会推送给用户。
 
 ## 目录结构
 

@@ -36,6 +36,7 @@
   "request_init": "無法建立 HTTP 請求",
   "request_failed": "網路請求失敗：{0}",
   "http_error": "伺服器返回錯誤（HTTP {0}）",
+  "rate_limited": "GitHub 請求過於頻繁，請在 {0} 後重試",
   "missing_url": "缺少安裝包地址",
   "missing_hash": "缺少 SHA-256 校驗值",
   "download_dir": "無法建立下載目錄: {0}",

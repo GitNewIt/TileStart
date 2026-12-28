@@ -36,6 +36,7 @@
   "request_init": "Could not create the HTTP request.",
   "request_failed": "Network request failed: {0}",
   "http_error": "Server error (HTTP {0})",
+  "rate_limited": "GitHub request limit reached. Try again after {0}.",
   "missing_url": "Missing installer URL.",
   "missing_hash": "Missing SHA-256 checksum.",
   "download_dir": "Could not create the download folder: {0}",
