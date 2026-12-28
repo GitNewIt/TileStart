@@ -211,7 +211,7 @@
   "version": "Version v{0} · {1}",
   "installed": "Installed",
   "portable": "Portable",
-  "description": "Bring Windows 10 tiles to Windows 11. Press Win or click Start for four tile sizes, draggable groups, live clock, calendar, system and photo tiles, pinyin search and per-monitor DPI scaling. Supports C# configuration files.",
+  "description": "Bring Windows 10 style tiles to Windows 11. Press Win or click Start to open.",
   "repository": "Source: {0}",
   "license": "· MIT License",
   "release_notes": "Release notes",

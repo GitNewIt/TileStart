@@ -211,7 +211,7 @@
   "version": "版本 v{0} · {1}",
   "installed": "安裝版",
   "portable": "可攜版",
-  "description": "在 Windows 11 上還原 Windows 10 風格的動態磚開始畫面。按一下 Win 鍵或工作列開始按鈕即可開啟，支援四種動態磚尺寸、分組與拖放排列、時鐘 / 日曆 / 系統監視 / 照片動態磚、拼音首字母搜尋和多顯示器異構 DPI，完全相容 C# 版設定檔。",
+  "description": "在 Windows 11 上還原 Windows 10 風格的動態磚開始畫面，按 Win 鍵或點選開始按鈕即可開啟。",
   "repository": "原始碼：{0}",
   "license": "· MIT 授權條款",
   "release_notes": "更新內容",

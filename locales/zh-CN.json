@@ -211,7 +211,7 @@
   "version": "版本 v{0} · {1}",
   "installed": "安装版",
   "portable": "便携版",
-  "description": "在 Windows 11 上还原 Windows 10 风格的磁贴开始屏幕。单击 Win 键或任务栏开始按钮即可打开，支持四种磁贴尺寸、分组与拖放排列、时钟 / 日历 / 系统监视 / 照片动态磁贴、拼音首字母搜索和多显示器异构 DPI，完全兼容 C# 版配置文件。",
+  "description": "在 Windows 11 上还原 Windows 10 风格的磁贴开始屏幕，按 Win 键或点击开始按钮即可打开。",
   "repository": "开源地址：{0}",
   "license": "· MIT 许可证",
   "release_notes": "更新内容",
